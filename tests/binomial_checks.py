@@ -4,8 +4,8 @@ Checks of the binomial loss against brute force, Bernoulli and Poisson.
 import itertools
 import numpy as np
 from scipy.stats import binom
-from src.polyads.data import generate_data
-from src.polyads.model import PolyadEstimator
+from polyads.data import generate_data
+from polyads.model import PolyadEstimator
 
 BETA = np.array([1.0, -0.5])
 

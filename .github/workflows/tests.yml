@@ -1,0 +1,29 @@
+name: Tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.8', '3.12']
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up Python ${{ matrix.python-version }}
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python-version }}
+    - name: Install the package
+      run: pip install . flake8
+    - name: Look for syntax errors and undefined names
+      run: flake8 src tests paper --select=E9,F63,F7,F82 --show-source
+    - name: Estimators against brute force
+      run: python tests/binomial_checks.py
+    - name: Exact variance against the pairwise loop
+      run: python tests/variance_checks.py
