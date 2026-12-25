@@ -140,7 +140,6 @@ if __name__ == "__main__":
                     n_rep=args.n_rep,
                     n=args.n,
                     m=m,
-                    estimators=tuple(args.estimators),
                 )
 
-            print_table(results, estimators=tuple(args.estimators))
+            print_table(results)

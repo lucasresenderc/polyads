@@ -53,6 +53,22 @@ def safe_se(var):
     return se
 
 
+def empirical_coverage(ests, se_est, beta_true, z=1.96):
+    """Nominal 95% interval coverage for each coefficient separately."""
+    ci_lo = ests - z * se_est
+    ci_hi = ests + z * se_est
+    coverage = np.empty(beta_true.size, dtype=np.float64)
+    for j in range(beta_true.size):
+        ok = np.isfinite(se_est[:, j])
+        if not np.any(ok):
+            coverage[j] = np.nan
+        else:
+            coverage[j] = np.mean(
+                (ci_lo[ok, j] <= beta_true[j]) & (beta_true[j] <= ci_hi[ok, j])
+            )
+    return coverage
+
+
 def monte_carlo(n_rep=N_REP, n_side=40, c=-5, beta_init=None, estimators=ESTIMATORS):
     if beta_init is None:
         beta_init = np.zeros(BETA_TRUE.size, dtype=np.float32)
@@ -78,18 +94,15 @@ def monte_carlo(n_rep=N_REP, n_side=40, c=-5, beta_init=None, estimators=ESTIMAT
             print(f"  {rep + 1}/{n_rep}", flush=True)
 
     out = {}
-    z = 1.96
     for name in estimators:
         ests = np.array(estimates[name])
         se_est = np.array(ses[name])
-        ci_lo = ests - z * se_est
-        ci_hi = ests + z * se_est
         out[name] = {
             "mean": ests.mean(axis=0),
             "sd": ests.std(axis=0, ddof=1),
             "bias": ests.mean(axis=0) - BETA_TRUE,
             "rmse": np.sqrt(((ests - BETA_TRUE) ** 2).mean(axis=0)),
-            "ci": np.mean((ci_lo <= BETA_TRUE) & (BETA_TRUE <= ci_hi), axis=0),
+            "coverage": empirical_coverage(ests, se_est, BETA_TRUE),
             "n_conv": int(np.sum(converged[name])),
             "mean_polyads": float(np.mean(n_polyads[name])),
         }
@@ -102,19 +115,22 @@ def print_results(results, estimators=ESTIMATORS):
     if panel:
         print(f"Mean positive edges per panel: {panel['mean_edges']:.0f}")
     print(f"\nTrue beta = {BETA_TRUE}")
+    print("cov = empirical coverage of nominal 95% intervals (beta[j] in [hat +/- 1.96 se])")
     print(
         f"{'Estimator':<22} | "
-        f"{'b0 mean':>7} {'sd':>6} {'ci':>5} | "
-        f"{'b1 mean':>7} {'sd':>6} {'ci':>5} | "
+        f"{'b0 mean':>7} {'sd':>6} {'cov':>5} | "
+        f"{'b1 mean':>7} {'sd':>6} {'cov':>5} | "
         f"{'conv':>4} {'polyads':>8}"
     )
     print("-" * 88)
     for name in estimators:
         r = results[name]
+        cov0 = r["coverage"][0]
+        cov1 = r["coverage"][1]
         print(
             f"{name:<22} | "
-            f"{r['mean'][0]:7.3f} {r['sd'][0]:6.3f} {r['ci'][0]:5.3f} | "
-            f"{r['mean'][1]:7.3f} {r['sd'][1]:6.3f} {r['ci'][1]:5.3f} | "
+            f"{r['mean'][0]:7.3f} {r['sd'][0]:6.3f} {cov0:5.3f} | "
+            f"{r['mean'][1]:7.3f} {r['sd'][1]:6.3f} {cov1:5.3f} | "
             f"{r['n_conv']:4d} {r['mean_polyads']:8.0f}"
         )
 

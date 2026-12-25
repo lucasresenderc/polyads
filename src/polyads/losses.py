@@ -26,6 +26,12 @@ LOSS_REGISTRY = {
         "extensive_margin": True,
         "dtype": np.int32,
     },
+    "binomial": {
+        "family": "qmle",
+        "kernel": "multiclass",
+        "extensive_margin": False,
+        "dtype": np.int32,
+    },
     "gmm_unleveled": {
         "family": "gmm",
         "leveled": False,

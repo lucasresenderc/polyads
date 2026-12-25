@@ -31,12 +31,15 @@ class PolyadEstimator:
             Maximum step size for parameter updates (default: 1.0).
         loss : str, optional
             Loss function name. Supported: 'poisson_binary', 'poisson_multiclass',
-            'poisson_binary_balanced', 'bernoulli', 'gmm_unleveled', 'gmm_leveled'.
+            'poisson_binary_balanced', 'bernoulli', 'binomial', 'gmm_unleveled', 'gmm_leveled'.
             (default: 'poisson_multiclass')
         max_n_polyads : int, optional
-            Maximum number of polyads to generate/use (default: 1e7).
+            Maximum number of polyads to generate/use (default: 1e8). For 'binomial' the cap
+            applies before polyads blocked by the trial limits are dropped.
         variance_threshold : float, optional
-            Threshold for variance approximation (default: 0.0). Ranges from 0 (never) to 1 (always).
+            Variance estimator (default: 0.0). 0 is the exact variance, in which each pair of
+            polyads sharing a link counts once; 1 is the Hajek projection, which tends to overstate
+            the standard errors. Values in between choose link by link.
         use_tqdm : bool, optional
             Whether to display a progress bar during fitting (default: False).
 
@@ -64,8 +67,8 @@ class PolyadEstimator:
         self.iterations_ = None
         self.time_ = None
 
-    def _validate_input(self, df, beta_init, eval_X, X, loss, indices, values):
-        return _validate_fit_inputs(df, beta_init, eval_X, X, loss, indices, values)
+    def _validate_input(self, df, beta_init, eval_X, X, loss, indices, values, trials):
+        return _validate_fit_inputs(df, beta_init, eval_X, X, loss, indices, values, trials)
 
     @staticmethod
     def default_eval_X(matrix: np.ndarray) -> 'callable':
@@ -86,6 +89,7 @@ class PolyadEstimator:
         eval_kwargs: 'dict | None' = None,
         X: 'np.ndarray | None' = None,
         loss: str = None,
+        trials: 'int | np.ndarray | callable | None' = None,
     ) -> 'PolyadEstimator':
         """
         Fit the polyad model to data.
@@ -103,6 +107,10 @@ class PolyadEstimator:
             Additional keyword arguments to pass to eval_X.
         X : np.ndarray or None, optional
             3D or 4D numpy array of features. If provided and eval_X is None, uses default_eval_X(X).
+        trials : int, np.ndarray or callable, optional
+            Known number of trials N_i, required by loss='binomial': a scalar, an array of
+            shape (n_1, ..., n_D), or a function of the index key. It must also cover cells
+            with a zero outcome; N_i = 0 marks a cell that cannot be realized.
 
         Returns
         -------
@@ -120,7 +128,7 @@ class PolyadEstimator:
 
         loss_name = loss if loss is not None else self.loss
 
-        df, beta_init = self._validate_input(df, beta_init, eval_X, X, loss_name, indices, values)
+        df, beta_init = self._validate_input(df, beta_init, eval_X, X, loss_name, indices, values, trials)
 
         result = _fit_polyad_estimator(
             beta_init,
@@ -134,6 +142,7 @@ class PolyadEstimator:
             loss=loss_name,
             max_n_polyads=self.max_n_polyads,
             variance_threshold=self.variance_threshold,
+            trials=trials,
         )
         self.beta_ = result['beta']
         self.n_edges_ = result['n_edges']
@@ -198,7 +207,7 @@ class PolyadEstimator:
                 eigvecs *= (np.abs(eigvecs) > 1e-8)
                 df = pd.DataFrame({
                     "eigenvalue": eigvals,
-                    "eigenvector": [eigvecs[i] for i in range(eigvecs.shape[0])],
+                    "eigenvector": list(eigvecs.T),
                 })
                 df.sort_values(by="eigenvalue", inplace=True)
                 print(df)

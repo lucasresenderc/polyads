@@ -167,6 +167,75 @@ def _evaluate_polyad_gmm(
 
 
 @jit(nopython=True)
+def _exact_link_covariance(D: int, p: int, alternates: np.ndarray, scores: np.ndarray) -> np.ndarray:
+    """
+    Sum of w_ab * outer(scores[a], scores[b]) over all pairs (a, b) of polyads through one
+    link, where w_ab = 2^-(number of equal alternates).
+
+    Few polyads are compared pair by pair. For many, the sum is reorganized so that its cost
+    grows with the number of polyads instead of the number of pairs.
+
+    Two polyads through a link that have k equal alternates share 2^k links, so w_ab makes
+    each pair count once over all links. Writing 2^-1{equal} = 1 - 1{equal}/2 in each
+    dimension and expanding the product over d gives
+
+        w_ab = sum over subsets S of the dimensions of (-1/2)^|S| * 1{alternates equal in S},
+
+    and for each S the sum over pairs is a sum of squares of group totals.
+
+    Parameters
+    ----------
+    alternates : np.ndarray
+        Second index of each polyad in each dimension (shape: [n, D]).
+    scores : np.ndarray
+        Contribution of each polyad to the score (shape: [n, p]).
+    """
+    n = scores.shape[0]
+    cov_term = np.zeros((p, p))
+
+    if n <= 2**(D + 1):
+        for a in range(n):
+            for b in range(a + 1):
+                n_equal = 0
+                for d in range(D):
+                    n_equal += alternates[a, d] == alternates[b, d]
+                for q in range(p):
+                    for r in range(p):
+                        cross = scores[a, q] * scores[b, r]
+                        if b < a:
+                            cross += scores[b, q] * scores[a, r]
+                        cov_term[q, r] += cross / 2**n_equal
+        return cov_term
+
+    # labels[S] numbers the groups of polyads with equal alternates in S (bit d of S: dimension d)
+    labels = np.zeros((2**D, n), dtype=np.int64)
+    for S in range(2**D):
+        n_groups = 1
+        if S > 0:
+            d = 0
+            while S >> (d + 1):
+                d += 1
+            keys = labels[S - 2**d] * (np.int64(alternates[:, d].max()) + 1) + alternates[:, d]
+            order = np.argsort(keys)
+            for k in range(1, n):
+                n_groups += keys[order[k]] != keys[order[k-1]]
+                labels[S, order[k]] = n_groups - 1
+        totals = np.zeros((n_groups, p))
+        for k in range(n):
+            for q in range(p):
+                totals[labels[S, k], q] += scores[k, q]
+        sign = 1.0
+        for d in range(D):
+            if (S >> d) & 1:
+                sign *= -0.5
+        for g in range(n_groups):
+            for q in range(p):
+                for r in range(p):
+                    cov_term[q, r] += sign * totals[g, q] * totals[g, r]
+    return cov_term
+
+
+@jit(nopython=True)
 def _compute_polyad_pairwise_covariance(
     D: int,
     p: int,
@@ -195,7 +264,7 @@ def _compute_polyad_pairwise_covariance(
     X_xis : np.ndarray
         Feature matrix for all polyads (shape: [n_polyads, p]).
     variance_threshold : float
-        Threshold for variance approximation.
+        0 for the exact variance, 1 for the projection; in between, chosen link by link.
 
     Returns
     -------
@@ -234,15 +303,12 @@ def _compute_polyad_pairwise_covariance(
                 grad_term += X_xis[polyad_permutations[i_p, 2*D]] * expectations[polyad_permutations[i_p, 2*D]]
             covariance_matrix = i/(i+1) * covariance_matrix + 1/(i+1) * grad_term[None, :] * grad_term[:, None]
         else:
-            cov_term = np.zeros((p,p))
-            for i_p in range(start, end):
-                # add it with itself
-                cov_term += (X_xis[polyad_permutations[i_p, 2*D]][None, :] * X_xis[polyad_permutations[i_p, 2*D]][:, None]) * (expectations[polyad_permutations[i_p, 2*D]] * expectations[polyad_permutations[i_p, 2*D]]) / 2**D
-                for i_pp in range(i_p + 1, end):
-                    # count twice the distance because we are only looping over half the matrix
-                    w = expectations[polyad_permutations[i_p, 2*D]] * expectations[polyad_permutations[i_pp, 2*D]] / 2 ** np.sum(polyad_permutations[i_p, D:2*D] == polyad_permutations[i_pp, D:2*D])
-                    cov_term += w * (X_xis[polyad_permutations[i_p, 2*D]][None, :] * X_xis[polyad_permutations[i_pp, 2*D]][:, None])
-                    cov_term += w * (X_xis[polyad_permutations[i_pp, 2*D]][None, :] * X_xis[polyad_permutations[i_p, 2*D]][:, None])
+            rows = polyad_permutations[start:end]
+            scores = np.empty((end - start, p))
+            for k in range(end - start):
+                for q in range(p):
+                    scores[k, q] = X_xis[rows[k, 2*D], q] * expectations[rows[k, 2*D]]
+            cov_term = _exact_link_covariance(D, p, rows[:, D:2*D], scores)
             covariance_matrix = i/(i+1) * covariance_matrix + 1/(i+1) * cov_term
 
         start = end

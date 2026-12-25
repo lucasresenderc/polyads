@@ -1,9 +1,10 @@
 import numpy as np
 import pandas as pd
 from .losses import SUPPORTED_LOSSES, resolve_loss
+from .utils import _eval_trials
 
 
-def _validate_fit_inputs(df, beta_init, eval_X, X, loss, index_columns, value_column):
+def _validate_fit_inputs(df, beta_init, eval_X, X, loss, index_columns, value_column, trials=None):
     """
     Validate inputs for PolyadEstimator.fit.
     Raises ValueError or TypeError with clear messages if invalid.
@@ -52,6 +53,12 @@ def _validate_fit_inputs(df, beta_init, eval_X, X, loss, index_columns, value_co
     # Only keep rows with nonzero values in the value column
     df = df[df[value_column] != 0].copy()
     df[value_column] = df[value_column].astype(cfg["dtype"])
+
+    if loss == "binomial":
+        if trials is None:
+            raise ValueError("binomial loss requires trials (scalar, array or callable).")
+        if (df[value_column].values > _eval_trials(trials, df[list(index_columns)].values)).any():
+            raise ValueError("binomial loss requires outcomes no larger than trials.")
 
     # beta_init check
     if np.isscalar(beta_init):

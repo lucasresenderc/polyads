@@ -50,11 +50,11 @@ def generate_jochmans_panel(
         return y, X, mu, alpha, gamma
 
     keys = np.where(y > 0)
-    df = pd.DataFrame({"i_0": keys[0], "i_1": keys[1], "Y": y[keys].astype(np.int32)})
+    df = pd.DataFrame({"i_0": keys[0], "i_1": keys[1], "Y": y[keys]})
     return df, X
 
 
-def generate_data(seed, n_ds, c, shape, beta, groups=None, return_full=False, y_mode="poisson"):
+def generate_data(seed, n_ds, c, shape, beta, groups=None, return_full=False, y_mode="poisson", trials=None):
     """
     Generate synthetic data for polyad model.
     Allows for p-dimensional features (last axis of X is p).
@@ -65,6 +65,9 @@ def generate_data(seed, n_ds, c, shape, beta, groups=None, return_full=False, y_
 
     When y_mode='bernoulli', Y is Bernoulli with
     P(Y=1) = sigmoid(linpred).
+
+    When y_mode='binomial', Y is Binomial(trials, sigmoid(linpred)), with trials
+    a scalar or an array of shape n_ds.
     """
     rng = np.random.default_rng(seed)
     D = len(n_ds)
@@ -98,6 +101,8 @@ def generate_data(seed, n_ds, c, shape, beta, groups=None, return_full=False, y_
     if y_mode == "bernoulli":
         prob = 1 / (1 + np.exp(-linpred))
         Y = rng.binomial(1, prob)
+    elif y_mode == "binomial":
+        Y = rng.binomial(trials, 1 / (1 + np.exp(-linpred)))
     elif y_mode == "poisson":
         if shape == np.inf:
             lam = np.exp(linpred)
@@ -106,7 +111,7 @@ def generate_data(seed, n_ds, c, shape, beta, groups=None, return_full=False, y_
             lam = rng.gamma(shape, np.exp(linpred)/shape)
             Y = rng.poisson(lam)
     else:
-        raise ValueError("y_mode must be 'poisson' or 'bernoulli'")
+        raise ValueError("y_mode must be 'poisson', 'bernoulli' or 'binomial'")
 
     keys = np.where(Y > 0)
     values = Y[Y>0]

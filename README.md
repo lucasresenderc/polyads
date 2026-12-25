@@ -9,10 +9,11 @@ Traditional PPML estimators may suffer from the incidental parameter problem whe
 **Key features:**
 - Conditional likelihood (PPML-style) for count data
 - Extensive-margin conditional logit for binary outcomes (`loss="bernoulli"`)
+- Binomial conditional logit with known trials (`loss="binomial"`)
 - GMM for multiplicative-error models with any non-negative outcome (`gmm_unleveled`, `gmm_leveled`)
 - Arbitrary fixed-effect structures (two-way, three-way, four-way, …)
 - Computationally efficient for sparse network data
-- Asymptotically valid inference via Hájek-projection sandwich variances
+- Asymptotically valid inference via sandwich variances that account for overlapping polyads
 
 ## Estimator families
 
@@ -24,6 +25,7 @@ All estimators share polyad enumeration, Newton optimization, and variance compu
 | `poisson_binary` | non-negative integers | Binary split of the orbit at its midpoint |
 | `poisson_binary_balanced` | non-negative integers | Binary split balancing probability mass |
 | `bernoulli` | binary `{0, 1}` | Extensive-margin polyad rules + conditional logit |
+| `binomial` | integers in `0..trials` | Conditional logit with known numbers of trials |
 | `gmm_unleveled` | non-negative (float OK) | GMM moment, unleveled bracket |
 | `gmm_leveled` | non-negative (float OK) | GMM moment, leveled bracket (better with non-negative covariates) |
 
@@ -33,8 +35,7 @@ Supported values are exported as `SUPPORTED_LOSSES` from `polyads`.
 
 ```python
 import numpy as np
-from src.polyads.data import generate_data
-from src.polyads.model import PolyadEstimator
+from polyads import PolyadEstimator, generate_data
 
 beta_true = np.array([1.0, -0.5], dtype=np.float32)
 df, X = generate_data(
@@ -72,13 +73,30 @@ estimator.fit(df, columns[:-1], columns[-1], np.zeros(2), X=X)
 estimator.summary()
 ```
 
+## Binomial (known trials)
+
+When each cell counts successes among `N_i` known trials with a logit link, pass the trials to `fit`. They can be a scalar, an array of shape `(n₁, …, nD)`, or a function of the index, and must also cover cells with a zero outcome.
+
+```python
+trials = np.random.default_rng(1).integers(1, 10, size=(40, 40, 40))
+df, X = generate_data(
+    seed=1, n_ds=(40, 40, 40), c=-5, shape=np.inf, beta=beta_true,
+    y_mode="binomial", trials=trials,
+)
+
+estimator = PolyadEstimator(loss="binomial")
+estimator.fit(df, columns[:-1], columns[-1], np.zeros(2), X=X, trials=trials)
+estimator.summary()
+```
+
+With `trials=1` this is the Bernoulli estimator; with many equal trials it approaches the Poisson one.
+
 ## GMM (multiplicative-error models)
 
 GMM losses require only conditional-mean assumptions (no Poisson distribution). Outcomes may be non-integer. For a two-way gravity panel, use `generate_jochmans_panel`:
 
 ```python
-from src.polyads.data import generate_jochmans_panel
-from src.polyads.model import PolyadEstimator
+from polyads import PolyadEstimator, generate_jochmans_panel
 
 df, X = generate_jochmans_panel(
     seed=1, design=1, n=50, m=50, prob_non_zero=0.05,
@@ -124,14 +142,14 @@ The method builds contrasts over structured subsets of edges (polyads). For coun
 ### Model setup
 
 ```python
-from src.polyads.model import PolyadEstimator
+from polyads import PolyadEstimator
 
 estimator = PolyadEstimator(
     loss="poisson_multiclass",    # see table above
     max_iter=100,
     tol=1e-4,
     max_n_polyads=int(1e8),
-    variance_threshold=0.0,       # 0 = exact pairwise variance; 1 = fast approximation
+    variance_threshold=0.0,       # 0 = exact variance; 1 = Hájek projection
     use_tqdm=False,
 )
 ```
@@ -211,6 +229,7 @@ Validation depends on `loss`:
 |-------------|--------------|
 | `poisson_*` | non-negative integers |
 | `bernoulli` | integers in `{0, 1}` (before zero-drop) |
+| `binomial` | integers no larger than `trials` |
 | `gmm_*` | finite non-negative values (float allowed) |
 
 Feature array shape: `(n₁, …, nD, p)`, or pass a callable `eval_X(key)` instead of materializing the full tensor.
@@ -247,6 +266,7 @@ print(f"Active polyads: {estimator.n_polyads_}")
 |--------|---------|
 | `tests/basic_usage.py` | Three-way Poisson DGP |
 | `tests/extensive_margin_example.py` | Bernoulli network |
+| `tests/binomial_checks.py` | Binomial loss against brute force, Bernoulli and Poisson |
 | `tests/gmm_example.py` | Jochmans panel, GMM unleveled and leveled |
 | `tests/polyad_dgp_monte_carlo.py` | Monte Carlo comparison of all loss families |
 | `tests/jochmans_table1_replication.py` | GMM replication over Jochmans designs |

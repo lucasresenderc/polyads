@@ -15,7 +15,7 @@ from .polyad_eval import (
     _evaluate_polyad_losses, _evaluate_polyad_gmm,
     _evaluate_loss, _compute_polyad_pairwise_covariance
 )
-from .polyad_generation import _find_active_polyads, _compute_polyad_permutation_groups
+from .polyad_generation import _find_active_polyads, _add_binomial_slack, _compute_polyad_permutation_groups
 from .utils import get_bar_description, _get_keys_values
 from .losses import resolve_loss
 
@@ -81,6 +81,7 @@ def _fit_polyad_estimator(
     loss: str = "poisson_multiclass",
     max_n_polyads: int = 1e7,
     variance_threshold: float = 0.0,
+    trials=None,
 ) -> dict:
     """
     Fit the polyad model using iterative optimization.
@@ -105,12 +106,16 @@ def _fit_polyad_estimator(
         Whether to display a progress bar using tqdm (default: False).
     loss : str, optional
         Loss function name. Supported: 'poisson_binary', 'poisson_multiclass',
-        'poisson_binary_balanced', 'bernoulli', 'gmm_unleveled', 'gmm_leveled'.
+        'poisson_binary_balanced', 'bernoulli', 'binomial', 'gmm_unleveled', 'gmm_leveled'.
         (default: 'poisson_multiclass')
     max_n_polyads : int, optional
         Maximum number of polyads to consider (default: 1e7).
     variance_threshold : float, optional
-        Threshold for variance approximation (default: 0.0). Ranges from 0 (never) to 1 (always).
+        Variance estimator (default: 0.0). 0 is the exact variance, in which each pair of
+        polyads sharing a link counts once; 1 is the Hajek projection, which tends to overstate
+        the standard errors. Values in between choose link by link.
+    trials : int, np.ndarray or callable, optional
+        Known number of trials N_i, used only by the 'binomial' loss.
 
     Returns
     -------
@@ -145,6 +150,12 @@ def _fit_polyad_estimator(
     xis, Y_xis, m_xis, M_xis = _find_active_polyads(
         D, primary_indices, edge_indices, edge_values, int(max_n_polyads),
         extensive_margin=cfg["extensive_margin"])
+
+    D_kernel = D
+    if loss == "binomial":
+        keep, Y_xis, m_xis, M_xis = _add_binomial_slack(D, xis, Y_xis, trials)
+        xis = xis[keep]
+        D_kernel = D + 1
 
     S_plus, S_minus = _compute_polyad_features_gmm(D, p, xis, eval_X, kwargs=eval_kwargs)
     X_xis = S_plus - S_minus
@@ -234,7 +245,7 @@ def _fit_polyad_estimator(
         iteration += 1
 
         log_likelihoods, expectations, variances = _evaluate_polyad_losses(
-            D, Y_xis, X_xis, m_xis, M_xis, beta, cfg["kernel"])
+            D_kernel, Y_xis, X_xis, m_xis, M_xis, beta, cfg["kernel"])
         loss_val, gradient, hessian = _evaluate_loss(p, X_xis, log_likelihoods, expectations, variances)
         gradient_norm = np.linalg.norm(gradient)
 

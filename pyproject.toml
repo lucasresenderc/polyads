@@ -4,13 +4,20 @@ build-backend = "hatchling.build"
 
 [project]
 name = "polyads"
-version = "0.0.1"
+version = "0.0.2"
 authors = [
   { name="Lucas Resende", email="lucasresenderc@gmail.com" },
 ]
-description = " A Python package for estimating multi-way gravity models with high-dimensional fixed effects. The polyad estimator addresses the incidental parameter problem in Poisson models by conditioning on sufficient statistics for fixed effects. "
+description = "A Python package for estimating multi-way gravity models with high-dimensional fixed effects. Supports conditional likelihood (Poisson), extensive-margin Bernoulli, and GMM estimators."
 readme = "README.md"
 requires-python = ">=3.8"
+dependencies = [
+    "numpy",
+    "pandas",
+    "scipy",
+    "numba",
+    "tqdm",
+]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
@@ -20,5 +27,8 @@ license = { file = "LICENSE" }
 [project.urls]
 Homepage = "https://lucasresenderc.github.io/"
 
-[tool.setuptools]
-license-files = []
+[tool.hatch.build.targets.sdist]
+only-include = ["src/polyads"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/polyads"]

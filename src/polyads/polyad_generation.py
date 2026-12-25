@@ -2,6 +2,7 @@ import numpy as np
 from numba import jit
 from .binary_search import _binary_search_edge_value
 from .polyad_utils import _generate_polyad_sign_patterns
+from .utils import _eval_trials
 
 
 @jit(nopython=True)
@@ -150,6 +151,32 @@ def _find_active_polyads(
                                 if i_current_polyad == int(max_n_polyads):
                                     return xis, Y_xis, m_xis, M_xis
     return xis[:i_current_polyad].copy(), Y_xis[:i_current_polyad].copy(), m_xis[:i_current_polyad].copy(), M_xis[:i_current_polyad].copy()
+
+
+def _add_binomial_slack(D: int, xis: np.ndarray, Y_xis: np.ndarray, trials) -> tuple:
+    """
+    Turn count-active polyads into binomial-active ones.
+
+    Moving r steps along a polyad sends Y_i to Y_i + r s_i and the slack
+    N_i - Y_i to N_i - Y_i - r s_i, so the weight prod_i 1 / (Y_i! (N_i - Y_i)!)
+    is the Poisson weight of a (D+1)-dimensional polyad whose extra dimension is
+    success / failure. Its corners are [Y, N - Y] with signs [s, -s], which is
+    the sign pattern generated for D+1.
+
+    Returns
+    -------
+    tuple
+        (keep, Y_xis, m_xis, M_xis): the mask of polyads that stay active, and
+        the 2**(D+1) corner values and orbit limits of those polyads.
+    """
+    grid, signs = _generate_polyad_sign_patterns(D + 1)
+    corners = np.stack([xis[:, d, grid[:2**D, d + 1]] for d in range(D)], axis=-1)
+    N_xis = _eval_trials(trials, corners.reshape(-1, D)).reshape(-1, 2**D)
+    Y_xis = np.hstack([Y_xis, N_xis - Y_xis])
+    m_xis = Y_xis[:, signs == 1].min(axis=1)
+    M_xis = Y_xis[:, signs == -1].min(axis=1)
+    keep = m_xis + M_xis > 0
+    return keep, Y_xis[keep], m_xis[keep], M_xis[keep]
 
 
 @jit(nopython=True)

@@ -23,3 +23,13 @@ def _get_keys_values(Y):
     keys = [Y_sorted[ Y_sorted[:,0] == i_1 , 1:D] for i_1 in i_1s]
     values = [Y_sorted[ Y_sorted[:,0] == i_1 , D] for i_1 in i_1s]
     return i_1s, keys, values
+
+
+def _eval_trials(trials, keys):
+    """Number of trials N_i at each row of keys, for scalar, array or callable trials."""
+    if callable(trials):
+        return np.array([trials(key) for key in keys], dtype=np.float64)
+    trials = np.asarray(trials, dtype=np.float64)
+    if trials.ndim == 0:
+        return np.full(len(keys), trials)
+    return trials[tuple(np.asarray(keys, dtype=np.int64).T)]
