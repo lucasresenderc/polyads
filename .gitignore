@@ -1,10 +1,14 @@
-# Ignore everything at the top level except the package, its tests and its metadata
+# Ignore everything at the top level except the package, its tests, its metadata
+# and the replication script of the paper
 /*
 !/src/
 !/tests/
 !/README.md
 !/LICENSE
 !/pyproject.toml
+!/paper/
+/paper/*
+!/paper/jss_polyads.py
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
