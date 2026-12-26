@@ -149,7 +149,6 @@ estimator = PolyadEstimator(
     max_iter=100,
     tol=1e-4,
     max_n_polyads=int(1e8),
-    variance_threshold=0.0,       # 0 = exact variance; 1 = Hájek projection
     use_tqdm=False,
 )
 ```
@@ -182,6 +181,42 @@ estimator.fit(
     X=features,
 )
 ```
+
+## Choosing the fixed effects
+
+By default the estimator removes the largest set of fixed effects, one for every combination of D − 1 indices. If your model has fewer, list them in `fixed_effects`. The estimator then uses more of the data, and it can estimate covariates that do not vary with every index:
+
+```python
+# log λ_ijt = β′X_ij + a_it + b_j, where X does not vary with t
+estimator.fit(
+    df=df, indices=["i", "j", "t"], values="y", beta_init=np.zeros(p),
+    X=X,                              # shape (n_i, n_j, n_t, p), or (n_i, n_j, 1, p)
+    fixed_effects=[("i", "t"), "j"],
+)
+print(estimator.comparisons_)         # ['(i,t) | j']
+```
+
+**Do not leave out a fixed effect that belongs in the model.** It is then not removed, and the estimates can be biased without any warning. Effects of a single index are always removed.
+
+**Comparisons.** `(i,t) | j` means that the pair (i, t) moves together and j moves separately: cells (i, j, t) and (i′, j′, t′) are compared with (i′, j, t′) and (i, j′, t). `i | j, same t` holds t fixed. The estimator finds the comparisons that remove your fixed effects. If there are several, it uses them all, counts each polyad once, and prints a message. To choose yourself:
+
+```python
+comparisons=[("i", "t"), "j"]                         # one
+comparisons=[[("i", "t"), "j"], ["i", ("j", "t")]]    # several
+```
+
+**`X_indices`** says with which indices each covariate varies, so that useless comparisons are skipped. With an array `X` it is not needed. With `eval_X` it saves time:
+
+```python
+estimator.fit(
+    df=df, indices=["i", "j", "t"], values="y", beta_init=np.zeros(2),
+    eval_X=compute_features,                      # still receives the full key (i, j, t)
+    fixed_effects=["i", "j", "t"],
+    X_indices=[("i", "j"), ("i", "j", "t")],      # one entry per covariate
+)
+```
+
+You get an error if a covariate is absorbed by a fixed effect, if `X_indices` disagrees with `X`, or if a comparison does not remove the fixed effects.
 
 ## Advanced features
 
@@ -232,7 +267,7 @@ Validation depends on `loss`:
 | `binomial` | integers no larger than `trials` |
 | `gmm_*` | finite non-negative values (float allowed) |
 
-Feature array shape: `(n₁, …, nD, p)`, or pass a callable `eval_X(key)` instead of materializing the full tensor.
+Feature array shape: `(n₁, …, nD, p)`, where an axis may have length 1 if no covariate varies with that index, or pass a callable `eval_X(key)` instead of materializing the full tensor.
 
 ## Diagnostics
 
@@ -250,7 +285,7 @@ print(f"Active polyads: {estimator.n_polyads_}")
 
 **No polyads found:** data too sparse or no variation within polyads.
 
-**Singular Hessian:** collinear features or variation absorbed by fixed effects.
+**Singular Hessian:** collinear features. A covariate that is absorbed by the fixed effects because it does not vary with enough indices gives an error instead.
 
 ## Best practices
 
@@ -267,6 +302,7 @@ print(f"Active polyads: {estimator.n_polyads_}")
 | `tests/basic_usage.py` | Three-way Poisson DGP |
 | `tests/extensive_margin_example.py` | Bernoulli network |
 | `tests/binomial_checks.py` | Binomial loss against brute force, Bernoulli and Poisson |
+| `tests/fixed_effects_checks.py` | Choice of fixed effects and comparisons against direct computation |
 | `tests/gmm_example.py` | Jochmans panel, GMM unleveled and leveled |
 | `tests/polyad_dgp_monte_carlo.py` | Monte Carlo comparison of all loss families |
 | `tests/jochmans_table1_replication.py` | GMM replication over Jochmans designs |

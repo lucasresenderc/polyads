@@ -27,3 +27,5 @@ jobs:
       run: python tests/binomial_checks.py
     - name: Exact variance against the pairwise loop
       run: python tests/variance_checks.py
+    - name: Choice of fixed effects against direct computation
+      run: python tests/fixed_effects_checks.py rule objective variance inputs

@@ -11,12 +11,12 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 import numpy as np
 import time
 from .polyad_eval import (
-    _compute_polyad_features_gmm,
     _evaluate_polyad_losses, _evaluate_polyad_gmm,
     _evaluate_loss, _compute_polyad_pairwise_covariance
 )
-from .polyad_generation import _find_active_polyads, _add_binomial_slack, _compute_polyad_permutation_groups
-from .utils import get_bar_description, _get_keys_values
+from .polyad_generation import _compute_polyad_permutation_groups
+from .pooling import find_polyads, cross_covariance
+from .utils import get_bar_description
 from .losses import resolve_loss
 
 
@@ -44,25 +44,32 @@ def _newton_step(
 
 
 def _sandwich_variance(
-    D: int,
     p: int,
-    num_polyads: int,
-    xis: np.ndarray,
-    plug_in: np.ndarray,
-    X_xis: np.ndarray,
+    polyads: list,
+    plug_in: list,
     jacobian: np.ndarray,
-    variance_threshold: float,
 ) -> tuple:
     """
-    Hájek-projection covariance sandwiched by the inverse Jacobian/Hessian.
+    Covariance of the score sandwiched by the inverse Jacobian/Hessian.
+
+    polyads holds one PolyadSet per comparison and plug_in the scalar score of its polyads. The
+    covariance adds up the pairs within each comparison and those between comparisons.
     """
-    xi_permutations, permutation_group_ends, n_pairs = _compute_polyad_permutation_groups(D, xis)
-    covariance_matrix = _compute_polyad_pairwise_covariance(
-        D, p, num_polyads,
-        xi_permutations, permutation_group_ends,
-        plug_in, X_xis,
-        variance_threshold=variance_threshold,
-    )
+    num_polyads = sum(s.size for s in polyads)
+    covariance_matrix, n_pairs = 0.0, 0
+    for s, values in zip(polyads, plug_in):
+        xi_permutations, permutation_group_ends, n = _compute_polyad_permutation_groups(s.K, s.codes)
+        covariance_matrix = covariance_matrix + _compute_polyad_pairwise_covariance(
+            s.K, p, num_polyads,
+            xi_permutations, permutation_group_ends,
+            values, s.X_xis,
+        )
+        n_pairs += n
+    if len(polyads) > 1:
+        scores = [s.X_xis.astype(np.float64) * values[:, None] for s, values in zip(polyads, plug_in)]
+        cross, n = cross_covariance(polyads, scores)
+        covariance_matrix = covariance_matrix + cross / num_polyads**2
+        n_pairs += n
     inv_jacobian = np.linalg.inv(jacobian)
     var = inv_jacobian @ covariance_matrix @ inv_jacobian.T
     return var, n_pairs
@@ -80,8 +87,9 @@ def _fit_polyad_estimator(
     use_tqdm: bool = False,
     loss: str = "poisson_multiclass",
     max_n_polyads: int = 1e7,
-    variance_threshold: float = 0.0,
     trials=None,
+    comparisons: list = None,
+    X_positions: list = None,
 ) -> dict:
     """
     Fit the polyad model using iterative optimization.
@@ -110,12 +118,13 @@ def _fit_polyad_estimator(
         (default: 'poisson_multiclass')
     max_n_polyads : int, optional
         Maximum number of polyads to consider (default: 1e7).
-    variance_threshold : float, optional
-        Variance estimator (default: 0.0). 0 is the exact variance, in which each pair of
-        polyads sharing a link counts once; 1 is the Hajek projection, which tends to overstate
-        the standard errors. Values in between choose link by link.
     trials : int, np.ndarray or callable, optional
         Known number of trials N_i, used only by the 'binomial' loss.
+    comparisons : list, optional
+        Groups of index positions that move together, one tuple of groups per comparison, as given
+        by choose_comparisons. By default each index is its own group.
+    X_positions : list, optional
+        Set of index positions with which each covariate varies (default: all).
 
     Returns
     -------
@@ -145,22 +154,19 @@ def _fit_polyad_estimator(
     cfg = resolve_loss(loss)
     is_gmm = cfg["family"] == "gmm"
 
-    primary_indices, edge_indices, edge_values = _get_keys_values(df.values)
-    edge_values = [v.astype(np.float64) for v in edge_values]
-    xis, Y_xis, m_xis, M_xis = _find_active_polyads(
-        D, primary_indices, edge_indices, edge_values, int(max_n_polyads),
-        extensive_margin=cfg["extensive_margin"])
+    if comparisons is None:
+        comparisons = [tuple((d,) for d in range(D))]
+    if X_positions is None:
+        X_positions = [frozenset(range(D))] * p
+    polyads = find_polyads(
+        df.iloc[:, :D].values.astype(np.int64), df.iloc[:, D].values, comparisons, X_positions,
+        eval_X, eval_kwargs, p, max_n_polyads, cfg["extensive_margin"],
+        trials=trials if loss == "binomial" else None)
+    # The binomial loss adds one dimension to each polyad: success or failure
+    extra = 1 if loss == "binomial" else 0
 
-    D_kernel = D
-    if loss == "binomial":
-        keep, Y_xis, m_xis, M_xis = _add_binomial_slack(D, xis, Y_xis, trials)
-        xis = xis[keep]
-        D_kernel = D + 1
-
-    S_plus, S_minus = _compute_polyad_features_gmm(D, p, xis, eval_X, kwargs=eval_kwargs)
-    X_xis = S_plus - S_minus
-
-    num_polyads: int = m_xis.size
+    num_polyads: int = sum(s.size for s in polyads)
+    weights = [s.size / num_polyads for s in polyads]  # objectives are means over all polyads
 
     if num_polyads == 0:
         if use_tqdm:
@@ -184,7 +190,6 @@ def _fit_polyad_estimator(
         leveled = cfg["leveled"]
         s = np.full(p, np.inf)
         G = np.full((p, p), np.inf)
-        g_is = np.empty(num_polyads)
         G_det = np.inf
         s_norm = np.inf
         update_norm = np.inf
@@ -193,8 +198,10 @@ def _fit_polyad_estimator(
         while iteration < max_iter:
             iteration += 1
 
-            s, G, g_is = _evaluate_polyad_gmm(
-                D, Y_xis, S_plus, S_minus, X_xis, M_xis, beta, leveled)
+            parts = [_evaluate_polyad_gmm(
+                q.K, q.Y_xis, q.S_plus, q.S_minus, q.X_xis, q.M_xis, beta, leveled) for q in polyads]
+            s, G = (sum(w * part[k] for w, part in zip(weights, parts)) for k in range(2))
+            g_is = [part[2] for part in parts]
             s_norm = np.linalg.norm(s)
 
             beta, update_norm, G_det, invertible = _newton_step(
@@ -217,7 +224,7 @@ def _fit_polyad_estimator(
                             f"Looping over {num_polyads} polyads to evaluate the variance")
 
                     var, n_pairs = _sandwich_variance(
-                        D, p, num_polyads, xis, g_is, X_xis, G, variance_threshold)
+                        p, polyads, g_is, G)
 
                 if use_tqdm:
                     progress_bar.close()
@@ -244,9 +251,13 @@ def _fit_polyad_estimator(
     while iteration < max_iter:
         iteration += 1
 
-        log_likelihoods, expectations, variances = _evaluate_polyad_losses(
-            D_kernel, Y_xis, X_xis, m_xis, M_xis, beta, cfg["kernel"])
-        loss_val, gradient, hessian = _evaluate_loss(p, X_xis, log_likelihoods, expectations, variances)
+        expectations, parts = [], []
+        for q in polyads:
+            log_likelihoods, expectation, variances = _evaluate_polyad_losses(
+                q.K + extra, q.Y_xis, q.X_xis, q.m_xis, q.M_xis, beta, cfg["kernel"])
+            parts.append(_evaluate_loss(p, q.X_xis, log_likelihoods, expectation, variances))
+            expectations.append(expectation)
+        loss_val, gradient, hessian = (sum(w * part[k] for w, part in zip(weights, parts)) for k in range(3))
         gradient_norm = np.linalg.norm(gradient)
 
         beta, update_norm, hessian_det, invertible = _newton_step(
@@ -270,7 +281,7 @@ def _fit_polyad_estimator(
                         f"Looping over {num_polyads} polyads to evaluate the variance")
 
                 var, n_pairs = _sandwich_variance(
-                    D, p, num_polyads, xis, expectations, X_xis, hessian, variance_threshold)
+                    p, polyads, expectations, hessian)
 
             if use_tqdm:
                 progress_bar.close()

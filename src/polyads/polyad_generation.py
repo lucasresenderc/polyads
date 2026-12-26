@@ -153,7 +153,7 @@ def _find_active_polyads(
     return xis[:i_current_polyad].copy(), Y_xis[:i_current_polyad].copy(), m_xis[:i_current_polyad].copy(), M_xis[:i_current_polyad].copy()
 
 
-def _add_binomial_slack(D: int, xis: np.ndarray, Y_xis: np.ndarray, trials) -> tuple:
+def _add_binomial_slack(D: int, xis: np.ndarray, Y_xis: np.ndarray, trials, group_of=None) -> tuple:
     """
     Turn count-active polyads into binomial-active ones.
 
@@ -163,6 +163,9 @@ def _add_binomial_slack(D: int, xis: np.ndarray, Y_xis: np.ndarray, trials) -> t
     success / failure. Its corners are [Y, N - Y] with signs [s, -s], which is
     the sign pattern generated for D+1.
 
+    group_of gives the group with which each index moves, when polyads are formed by D groups of
+    indices; by default each index is its own group.
+
     Returns
     -------
     tuple
@@ -170,8 +173,10 @@ def _add_binomial_slack(D: int, xis: np.ndarray, Y_xis: np.ndarray, trials) -> t
         the 2**(D+1) corner values and orbit limits of those polyads.
     """
     grid, signs = _generate_polyad_sign_patterns(D + 1)
-    corners = np.stack([xis[:, d, grid[:2**D, d + 1]] for d in range(D)], axis=-1)
-    N_xis = _eval_trials(trials, corners.reshape(-1, D)).reshape(-1, 2**D)
+    if group_of is None:
+        group_of = np.arange(D)
+    corners = np.stack([xis[:, d, grid[:2**D, g + 1]] for d, g in enumerate(group_of)], axis=-1)
+    N_xis = _eval_trials(trials, corners.reshape(-1, len(group_of))).reshape(-1, 2**D)
     Y_xis = np.hstack([Y_xis, N_xis - Y_xis])
     m_xis = Y_xis[:, signs == 1].min(axis=1)
     M_xis = Y_xis[:, signs == -1].min(axis=1)

@@ -11,20 +11,28 @@ Each part writes to paper/results/, and jss_polyads.tex picks those files up whe
 is compiled again. --quick writes to paper/results_quick/, which the paper ignores.
 
 Part           Paper          Output
-listings       Section 4      listing_{poisson,bernoulli,binomial,gmm}.txt
+listings       Section 4      listing_{poisson,bernoulli,binomial,gmm,effects}.txt
 case_study     Section 5      case_study.tex, case_study.txt (trip counts), listing_case.txt
                               downloads 13 public files to paper/data/ on the first run
 checks         Section 6.1    checks.tex
 mc_poisson     Section 6.2    mc_poisson.tex
 mc_logit       Section 6.2    mc_logit.tex
-scaling        Section 6.3    scaling.tex  (PPML needs pyfixest, also in case_study)
-variance       Section 6.4    variance.tex
+mc_effects     Section 6.2    mc_effects.tex
+scaling        Section 6.3    scaling_{one_core,all_cores,stata}.csv (one line per fit),
+                              scaling_{times,crossover,estimates}.tex, scaling.pdf; needs pyfixest,
+                              matplotlib, and Stata with ppmlhdfe (without Stata, its recorded
+                              times in scaling_stata.csv are used)
 """
 import argparse
 import contextlib
 import io
 import itertools
+import os
 import platform
+import shutil
+import subprocess
+import sys
+import tempfile
 import time
 import urllib.request
 from multiprocessing import Pool
@@ -39,7 +47,7 @@ from scipy.stats import binom, poisson
 from polyads import PolyadEstimator, generate_data, generate_jochmans_panel
 
 BETA = np.array([1.0, -0.5])
-PARTS = ("listings", "case_study", "checks", "mc_poisson", "mc_logit", "scaling", "variance")
+PARTS = ("listings", "case_study", "checks", "mc_poisson", "mc_logit", "mc_effects", "scaling")
 
 
 def fit(df, X, loss, beta_init=None, trials=None, **options):
@@ -90,8 +98,21 @@ def listing_gmm():
     est.summary()
 
 
+def listing_effects():
+    rng = np.random.default_rng(1)
+    x = rng.normal(size=(40, 40, 1, 1))
+    a = rng.normal(scale=0.25, size=(40, 1, 40))
+    g = rng.normal(scale=0.25, size=(1, 40, 1))
+    Y = rng.poisson(np.exp(-5 - 1.0 * x[..., 0] + a + g))
+    i, j, t = np.nonzero(Y)
+    df = pd.DataFrame({"i": i, "j": j, "t": t, "Y": Y[i, j, t]})
+    est = PolyadEstimator(loss="poisson_multiclass")
+    est.fit(df, ["i", "j", "t"], "Y", np.zeros(1), X=x, fixed_effects=[("i", "t"), "j"])
+    est.summary()
+
+
 def listings(out, quick):
-    for listing in (listing_poisson, listing_bernoulli, listing_binomial, listing_gmm):
+    for listing in (listing_poisson, listing_bernoulli, listing_binomial, listing_gmm, listing_effects):
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
             listing()
@@ -201,7 +222,7 @@ def case_study(out, quick):
     rows = [[label, code(loss)] + cells(est.beta_, np.sqrt(np.diag(est.var_)))
             + [f"{est.n_polyads_:,}" if est.converged_ else "not converged"]
             for label, loss, est in fits]
-    ppml = ppml_fit(df, X.shape[:-1], X)
+    ppml = ppml_fit(ppml_data(df, X.shape[:-1], X))
     if ppml is not None:
         rows.insert(2, ["Trips", r"PPML (\pkg{pyfixest})"] + cells(ppml.coef(), ppml.se()) + ["--"])
     (out / "case_study.tex").write_text(table(rows))
@@ -313,69 +334,365 @@ def mc_logit(out, quick, processes):
     (out / "mc_logit.tex").write_text(table(rows))
 
 
-def variance(out, quick, processes):
-    thresholds = (0.0, 0.1, 1.0)  # with D = 3, anything from 1/3 on is the projection
-    n_rep, n_side, c = (4, 20, -3) if quick else (100, 40, -3.5)
-    fits = [("poisson_multiclass", {"variance_threshold": t}) for t in thresholds]
-    with Pool(processes) as pool:
-        runs = simulate(pool, n_rep, n_side, c, "poisson", None, fits)
+# Fixed effects, their label, comparisons (None: chosen by the package) and their label
+EFFECTS = (
+    ([("i", "t"), "j"], r"$\alpha_{it}+\gamma_j$", None, r"$(i,t)\mid j$"),
+    ([("i", "t"), ("j", "t")], r"$\alpha_{it}+\gamma_{jt}$", None, r"$i\mid j$, same $t$"),
+    (["i", "j", "t"], r"$\alpha_i+\gamma_j+\delta_t$", None, r"$(i,t)\mid j$ and $i\mid(j,t)$"),
+    (["i", "j", "t"], "", [("i", "t"), "j"], r"$(i,t)\mid j$"),
+    (["i", "j", "t"], "", ["i", "j"], r"$i\mid j$, same $t$"),
+)
+
+
+def replicate_effects(job):
+    """One network whose covariate varies only with i and j, with true coefficient 1."""
+    seed, k, n_ds, c = job
+    effects, _, comparisons, _ = EFFECTS[k]
+    rng = np.random.default_rng(seed)
+    x = rng.normal(size=(*n_ds[:2], 1, 1))
+    eta = c + x[..., 0]
+    for effect in effects:
+        eta = eta + rng.normal(scale=0.5, size=[n if name in effect else 1 for name, n in zip("ijt", n_ds)])
+    Y = rng.poisson(np.exp(eta))
+    keys = np.nonzero(Y)
+    df = pd.DataFrame({**dict(zip("ijt", keys)), "Y": Y[keys]})
+    with contextlib.redirect_stdout(io.StringIO()):  # the message about several comparisons
+        est = PolyadEstimator().fit(df, ["i", "j", "t"], "Y", np.zeros(1), X=x,
+                                    fixed_effects=effects, comparisons=comparisons)
+    return est.beta_[0], np.sqrt(est.var_[0, 0]), est.n_edges_, est.n_polyads_, est.time_
+
+
+def mc_effects(out, quick, processes):
+    n_rep, n_ds, intercepts = (4, (12, 12, 4), (-2, -1)) if quick else (100, (30, 30, 4), (-4.5, -3))
     rows = []
-    for t, (beta, se, _, seconds) in zip(thresholds, runs):
-        ratio, cover = se.mean(axis=0) / beta.std(axis=0, ddof=1), coverage(beta, se)
-        rows.append([f"{t:.1f}", f"{ratio[0]:.2f}", f"{ratio[1]:.2f}",
-                     f"{cover[0]:.2f}", f"{cover[1]:.2f}", f"{np.median(seconds):.2f}"])
-    (out / "variance.tex").write_text(table(rows))
+    with Pool(processes) as pool:
+        for k, (_, effects, _, comparison) in enumerate(EFFECTS):
+            row = [effects, comparison]
+            for c in intercepts:
+                beta, se, links, polyads, seconds = np.array(
+                    pool.map(replicate_effects, [(seed, k, n_ds, c) for seed in range(1, n_rep + 1)])).T
+                cover = (np.abs(beta - 1) <= 1.96 * se).mean()
+                row += [f"{np.median(polyads):,.0f}",
+                        f"{beta.mean():.3f} ({beta.std(ddof=1):.3f}) [{cover:.2f}]"]
+                print(f"mc_effects: {k}, c = {c}: {np.median(links):.0f} links, "
+                      f"{np.isfinite(se).sum()} of {n_rep} with an estimate, {np.median(seconds):.2f} s")
+            rows.append(row)
+    (out / "mc_effects.tex").write_text(table(rows))
 
 
 # ------------------------------------------------------------------ Section 6.3: scaling
 
-def ppml_fit(df, n_ds, X):
-    """PPML on all n cells with pyfixest, clustered by the first D - 1 dimensions,
-    or None if pyfixest is not installed."""
-    try:
-        import pyfixest
-    except ImportError:
-        return None
+def ppml_data(df, n_ds, X):
+    """All n cells with their covariates, one column per fixed effect, and the zeros filled in."""
     D = len(n_ds)
     index = np.indices(n_ds).reshape(D, -1)
-    data = pd.DataFrame({"x0": X[..., 0].ravel(), "x1": X[..., 1].ravel(), "Y": 0})
+    data = pd.DataFrame({f"x{k}": X[..., k].ravel() for k in range(X.shape[-1])})
+    data["Y"] = 0
     data.loc[np.ravel_multi_index(tuple(df.iloc[:, :D].values.T), n_ds), "Y"] = df.iloc[:, D].values
     for d in range(D):
         data[f"f{d}"] = np.ravel_multi_index(
             tuple(index[k] for k in range(D) if k != d), tuple(n_ds[k] for k in range(D) if k != d))
-    return pyfixest.fepois("Y ~ x0 + x1 | " + " + ".join(f"f{d}" for d in range(D)), data=data,
-                           vcov={"CRV1": f"f{D - 1}"})
+    return data
+
+
+def ppml_fit(data):
+    """PPML with pyfixest, clustered by the first D - 1 dimensions, or None if not installed."""
+    try:
+        import pyfixest
+    except ImportError:
+        return None
+    x, f = ([c for c in data.columns if c.startswith(letter)] for letter in "xf")
+    return pyfixest.fepois(f"Y ~ {' + '.join(x)} | {' + '.join(f)}", data=data, vcov={"CRV1": f[-1]})
+
+
+# Sparse networks as in Resende et al. (2025): |E| = C sqrt(n), with n growing.
+# For each D: true beta, number of values of i_1 (and i_2) for each n, values of C
+SPARSE = {
+    2: (1, (450, 900, 1800), (0.125, 0.25, 0.5, 1)),
+    3: (1, (200, 400, 800), (1, 2, 4, 8, 16)),
+    4: (20, (116, 232, 463), (1, 2, 4, 8, 16)),
+}
+SPARSE_QUICK = {2: (1, (60, 90), (0.5, 1)), 3: (1, (40, 60), (4, 8)), 4: (20, (30, 40), (4, 8))}
+# Denser networks, to find where ppmlhdfe overtakes polyads; not run at the largest n, to save time
+SPARSE_DENSER = {2: (2, 4), 3: (32, 64)}
+
+
+def sparse_designs(quick):
+    """All (D, side, C) to be timed."""
+    if quick:
+        return [(D, side, C) for D, (_, sides, constants) in SPARSE_QUICK.items()
+                for side in sides for C in constants]
+    return [(D, side, C) for D, (_, sides, constants) in SPARSE.items() for side in sides
+            for C in constants + (SPARSE_DENSER.get(D, ()) if side < sides[-1] else ())]
+
+
+def sparse_network(D, side, C, seed):
+    """Poisson network with about C sqrt(n) links; the intercept is set to reach that number."""
+    rng = np.random.default_rng(seed)
+    noise = lambda *shape: rng.normal(0, 0.25, shape)
+    if D == 2:    # the first period of the three-way design
+        w, v = noise(side, 1), noise(1, side)
+        x = w + v + noise(side, side)
+        eta = x + w + v
+    elif D == 3:  # Section 6.1 of the arXiv paper: five periods, covariate correlated over time
+        u, w, v = noise(side, side, 1), noise(side, 1, 5), noise(1, side, 5)
+        x = np.zeros((side, side, 5))
+        for t in range(5):
+            x[:, :, t] = x[:, :, t - 1] / 2 + w[:, :, t] + v[:, :, t] + noise(side, side)
+        eta = x + u + w + v
+    else:         # Appendix C of the arXiv paper: cities x cities x 3 sectors x 5 periods, local shocks
+        n_ds = (side, side, 3, 5)
+        i, j, k, t = np.ogrid[:side, :side, :3, :5]
+        x = (abs(i - j) <= 5) * (k >= 1) * (t >= 3) * rng.uniform(size=n_ds)
+        eta = 20 * x
+        for d in range(4):
+            eta = eta + rng.normal(size=tuple(1 if e == d else m for e, m in enumerate(n_ds)))
+    mean = np.exp(eta - eta.max())
+    low, high = -60.0, 60.0  # bisection on the intercept: E|E| = sum of P(Y_i > 0)
+    for _ in range(50):
+        c = (low + high) / 2
+        if -np.expm1(-np.exp(c) * mean).sum() < C * np.sqrt(mean.size):
+            low = c
+        else:
+            high = c
+    return rng.poisson(np.exp(c) * mean), x[..., None].astype(np.float32)
+
+
+def scaling_worker(path, quick, methods, seeds):
+    """Time the methods on every sparse network and append one line per fit to a CSV file."""
+    import csv
+    import warnings
+    warnings.filterwarnings("ignore")
+
+    def run(D, side, C, seed):
+        Y, X = sparse_network(D, side, C, seed)
+        keys = np.nonzero(Y)
+        df = pd.DataFrame({**{f"i_{d}": keys[d] for d in range(D)}, "Y": Y[keys]})
+        lines = []
+        for method in methods:
+            data = ppml_data(df, Y.shape, X) if method == "pyfixest" else None
+            beta, se, polyads, status = np.nan, np.nan, "", "ok"
+            start = time.perf_counter()
+            if method == "pyfixest":
+                try:
+                    est = ppml_fit(data)
+                    if est is None:
+                        continue
+                except Exception as error:  # pyfixest found no solution; the reason is kept
+                    status = str(error).split(".")[0].replace(",", ";").replace("\n", " ")[:80]
+                else:
+                    beta, se = est.coef().iloc[0], est.se().iloc[0]
+            else:
+                est = fit(df, X, "poisson_multiclass")
+                beta, se, polyads = est.beta_[0], np.sqrt(est.var_[0, 0]), est.n_polyads_
+                if not est.converged_ or not np.isfinite(se):
+                    status = "no estimate"
+            seconds = time.perf_counter() - start
+            lines.append([D, Y.size, C, seed, len(df), method, f"{seconds:.5f}", beta, se, polyads, status])
+        return lines
+
+    for D in (2, 3, 4):  # compile, and load pyfixest
+        run(D, 40, 4 if D > 2 else 1, 0)
+    with open(path, "w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow("D n C seed links method seconds beta se polyads status".split())
+        for seed in range(1, seeds + 1):
+            for design in sparse_designs(quick):
+                writer.writerows(run(*design, seed))
+                file.flush()
+
+
+STATA_LIMIT = 120  # seconds allowed for one ppmlhdfe fit
+STATA_PROGRAM = """args D
+set processors 1
+local fe f0
+forvalues d = 1/`=`D' - 1' {
+    local fe `fe' f`d'
+}
+use "warm_up.dta", clear
+capture ppmlhdfe Y x0, absorb(`fe') vce(cluster f`=`D' - 1')
+use "network.dta", clear
+timer clear
+timer on 1
+capture noisily ppmlhdfe Y x0, absorb(`fe') vce(cluster f`=`D' - 1')
+local rc = _rc
+timer off 1
+quietly timer list 1
+local seconds = r(t1)
+local b nan
+local se nan
+if `rc' == 0 & e(converged) == 1 {
+    local b = _b[x0]
+    local se = _se[x0]
+}
+file open h using "result.txt", write replace
+file write h "`seconds' `b' `se' `rc'"
+file close h
+"""
+
+
+def find_stata():
+    """Stata executable: the variable STATA, the command path, or the usual place on a Mac."""
+    names = [os.environ.get("STATA"), "stata-mp", "stata-se", "stata",
+             "/Applications/Stata/StataMP.app/Contents/MacOS/stata-mp"]
+    return next((shutil.which(name) for name in names if name and shutil.which(name)), None)
+
+
+def stata_job(job):
+    """One ppmlhdfe fit in its own Stata process, stopped after STATA_LIMIT seconds."""
+    stata, D, side, C, seed = job
+    data = {}
+    for name, design in (("warm_up", (D, 40, 4 if D > 2 else 1, 0)), ("network", (D, side, C, seed))):
+        Y, X = sparse_network(*design)
+        keys = np.nonzero(Y)
+        df = pd.DataFrame({**{f"i_{d}": keys[d] for d in range(D)}, "Y": Y[keys]})
+        data[name] = ppml_data(df, Y.shape, X)
+    with tempfile.TemporaryDirectory() as folder:
+        for name, frame in data.items():
+            frame.to_stata(Path(folder) / f"{name}.dta", write_index=False)
+        (Path(folder) / "fit.do").write_text(STATA_PROGRAM)
+        process = subprocess.Popen([stata, "-q", "-b", "do", "fit.do", str(D)], cwd=folder,
+                                   stdout=subprocess.DEVNULL)
+        # The limit is on the timed fit; the allowance covers starting Stata and the warm-up
+        try:
+            process.wait(STATA_LIMIT + 10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            seconds, beta, se, status = STATA_LIMIT, "nan", "nan", "time limit"
+        else:
+            seconds, beta, se, rc = (Path(folder) / "result.txt").read_text().split()
+            status = "ok" if beta != "nan" else f"error {rc}"
+            if status == "ok" and float(se) == 0:  # reported as converged, but not an estimate
+                status = "zero standard error"
+            if float(seconds) > STATA_LIMIT:
+                seconds, beta, se, status = STATA_LIMIT, "nan", "nan", "time limit"
+    return [D, Y.size, C, seed, len(df), "ppmlhdfe", seconds, beta, se, "", status]
+
+
+def scaling_stata(path, quick, seeds):
+    """Time ppmlhdfe on the same networks, on one processor.
+
+    A first pass, three fits at a time, finds the fits that do not end within STATA_LIMIT. The others
+    are then timed one at a time, because fits that share the machine slow each other down.
+    """
+    import csv
+    stata = find_stata()
+    if stata is None:
+        print("Stata not found: the ppmlhdfe times are read from", path)
+        return
+    jobs = [(stata, *design, seed) for seed in range(1, seeds + 1) for design in sparse_designs(quick)]
+    with Pool(3) as pool:
+        first = pool.map(stata_job, jobs, chunksize=1)
+    with open(path, "w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow("D n C seed links method seconds beta se polyads status".split())
+        for job, line in zip(jobs, first):
+            writer.writerow(line if line[-1] == "time limit" else stata_job(job))
+            file.flush()
+
+
+def crossover(constants, ratio):
+    """C at which the time ratio PPML / polyads crosses one, by interpolation in logs."""
+    x, y = np.log(constants), np.log(ratio)
+    for k in range(len(x) - 1):
+        if y[k] > 0 >= y[k + 1]:
+            return f"{np.exp(x[k] + (x[k + 1] - x[k]) * y[k] / (y[k] - y[k + 1])):.2g}"
+    return f"$<{constants[0]:g}$" if y[0] <= 0 else f"$>{constants[-1]:g}$"
 
 
 def scaling(out, quick):
-    # About 1e6 cells throughout; a two-way panel has ~|E|^2 / 2 active polyads, hence fewer edges
-    designs = (((1000, 1000), (250, 500, 1000)), ((100, 100, 100), (2000, 4000, 8000, 16000)))
-    if quick:
-        designs = (((100, 100), (100,)), ((30, 30, 30), (500,)))
-    rows = []
-    for n_ds, targets in designs:
-        for k, target in enumerate((targets[0],) + targets):
-            # E[exp(linpred - c)] = exp(|beta|^2 / 2 + D 0.25^2 / 2) for the simulated features
-            c = np.log(target / np.prod(n_ds)) - (BETA @ BETA + len(n_ds) * 0.25**2) / 2
-            df, X = generate_data(1, n_ds, c, np.inf, BETA)
-            est = fit(df, X, "poisson_multiclass")
-            start = time.time()
-            try:
-                ppml = ppml_fit(df, n_ds, X)
-            except ValueError as error:  # pyfixest raises this when it does not converge
-                if "converge" not in str(error):
-                    raise
-                ppml = "failed"
-            seconds = time.time() - start
-            if k > 0:  # the first fit only compiles
-                if ppml in (None, "failed"):
-                    ppml_cells = ["--" if ppml is None else "no convergence", "--"]
-                else:
-                    ppml_cells = [f"${ppml.coef().iloc[0]:.3f}$ ({ppml.se().iloc[0]:.3f})", f"{seconds:.2f}"]
-                rows.append([str(len(n_ds)), f"{est.n_edges_:,}", f"{est.n_polyads_:,}",
-                             f"${est.beta_[0]:.3f}$ ({np.sqrt(est.var_[0, 0]):.3f})", f"{est.time_:.2f}"]
-                            + ppml_cells)
-    (out / "scaling.tex").write_text(table(rows))
+    seeds = 2 if quick else 10
+    threads = ("RAYON_NUM_THREADS", "OMP_NUM_THREADS", "NUMBA_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
+               "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
+    one_core = {**os.environ, **{name: "1" for name in threads}}
+    # Each run is a separate process, one after the other: the number of threads is fixed at start
+    for name, methods, env in (("one_core", "polyads,pyfixest", one_core), ("all_cores", "pyfixest", None)):
+        subprocess.run([sys.executable, __file__, "--scaling-worker", str(out / f"scaling_{name}.csv"),
+                        "--methods", methods, "--seeds", str(seeds)] + ["--quick"] * quick,
+                       env=env, check=True)
+    scaling_stata(out / "scaling_stata.csv", quick, seeds)
+    scaling_tables(out)
+
+
+def scaling_tables(out):
+    one, all_cores, stata = (pd.read_csv(out / f"scaling_{name}.csv")
+                             for name in ("one_core", "all_cores", "stata"))
+    # A fit reported as converged with a standard error of zero is not an estimate
+    stata.loc[(stata.status == "ok") & (stata.se == 0), "status"] = "zero standard error"
+    runs = {method: one[one.method == method] for method in ("polyads", "pyfixest")}
+    runs.update(ppmlhdfe=stata, all_cores=all_cores)
+    cells = {name: data.groupby(["D", "n", "C"]) for name, data in runs.items()}
+    seconds = {name: groups.seconds.median() for name, groups in cells.items()}
+    solved = {name: groups.status.apply(lambda s: (s == "ok").mean()) for name, groups in cells.items()}
+    sizes = {D: sorted(one[one.D == D].n.unique()) for D in (2, 3, 4)}
+    # Values of C that were run, for each D and n
+    grid = {(D, n): sorted(one[(one.D == D) & (one.n == n)].C.unique()) for D in sizes for n in sizes[D]}
+
+    def clock(name, key):
+        if key not in seconds[name]:
+            return "--"
+        value = seconds[name][key]
+        if name == "ppmlhdfe" and value >= STATA_LIMIT:
+            return f"$>{STATA_LIMIT}$"
+        text = f"{value:.2f}" if value < 10 else f"{value:.1f}"
+        return text + (r"$^{\ast}$" if solved[name][key] <= 0.5 else "")
+
+    times, crossings, estimates = [], [], []
+    for D in sizes:
+        for C in grid[D, sizes[D][0]]:
+            times.append([str(D), f"{C:g}"] + [clock(name, (D, n, C)) for n in sizes[D]
+                                               for name in ("polyads", "ppmlhdfe", "pyfixest")])
+            key = (D, sizes[D][-1], C)
+            if C not in grid[D, sizes[D][-1]]:
+                continue
+            fits = {name: groups.get_group(key) for name, groups in cells.items()}
+            row = [str(D), f"{C:g}", f"{fits['polyads'].links.median():,.0f}",
+                   f"{fits['polyads'].polyads.astype(float).median():,.0f}"]
+            for name in ("polyads", "ppmlhdfe", "pyfixest"):
+                good = fits[name][fits[name].status == "ok"].beta
+                row += [f"{good.mean():.2f} ({good.std(ddof=1):.2f})" if len(good) > 1 else "--",
+                        str(len(good))]
+            estimates.append(row)
+        crossings.append([str(D)] + [
+            crossover(grid[D, n], np.array([seconds[name][D, n, C] / seconds["polyads"][D, n, C]
+                                            for C in grid[D, n]]))
+            for name in ("ppmlhdfe", "pyfixest", "all_cores") for n in sizes[D]])
+    (out / "scaling_times.tex").write_text(table(times))
+    (out / "scaling_estimates.tex").write_text(table(estimates))
+    (out / "scaling_crossover.tex").write_text(table(crossings))
+
+    import matplotlib
+    matplotlib.use("pdf")
+    import matplotlib.pyplot as plt
+    figure, axes = plt.subplots(2, len(sizes), figsize=(7.2, 4.4), sharey="row", sharex="col")
+    for line, name in zip(axes, ("ppmlhdfe", "pyfixest")):
+        for ax, D in zip(line, sizes):
+            for n, color, marker in zip(sizes[D], ("#9ecae1", "#4292c6", "#08306b"), "os^"):
+                constants = grid[D, n]
+                ratio = [seconds[name][D, n, C] / seconds["polyads"][D, n, C] for C in constants]
+                ax.plot(constants, ratio, color=color, linewidth=1.3, marker=marker, markersize=4,
+                        label=f"{n / 1e6:.1f}")
+                limit = [(C, y) for C, y in zip(constants, ratio)
+                         if name == "ppmlhdfe" and seconds[name][D, n, C] >= STATA_LIMIT]
+                if limit:  # open markers: PPML was stopped, so the ratio is a lower bound
+                    ax.plot(*zip(*limit), linestyle="", marker=marker, markersize=4,
+                            markeredgecolor=color, markerfacecolor="white")
+            ax.axhline(1, color="black", linewidth=0.8, linestyle="--")
+            ax.set(xscale="log", yscale="log")
+            ax.set_xticks(grid[D, sizes[D][0]], [f"{C:g}" for C in grid[D, sizes[D][0]]])
+            ax.minorticks_off()
+            for side in ("top", "right"):
+                ax.spines[side].set_visible(False)
+        line[0].set_ylabel(f"time of {name} / polyads", fontsize=8)
+    for ax, D in zip(axes[0], sizes):
+        ax.set_title(f"$D={D}$")
+    for ax in axes[1]:
+        ax.set_xlabel(r"$C=|\mathcal{E}|/\sqrt{n}$")
+    axes[0, 0].legend(title="Million cells", fontsize=7, title_fontsize=7, frameon=False)
+    figure.tight_layout()
+    figure.savefig(out / "scaling.pdf")
+    plt.close(figure)
 
 
 if __name__ == "__main__":
@@ -383,13 +700,19 @@ if __name__ == "__main__":
     parser.add_argument("parts", nargs="*", default=[], help=f"any of {PARTS}; default all")
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--processes", type=int, default=6)
+    parser.add_argument("--scaling-worker", help=argparse.SUPPRESS)
+    parser.add_argument("--methods", help=argparse.SUPPRESS)
+    parser.add_argument("--seeds", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.scaling_worker:  # started by scaling(), with a fixed number of threads
+        scaling_worker(args.scaling_worker, args.quick, args.methods.split(","), args.seeds)
+        sys.exit()
 
     out = Path(__file__).parent / ("results_quick" if args.quick else "results")
     out.mkdir(exist_ok=True)
     for part in args.parts or PARTS:
         start = time.time()
-        if part in ("mc_poisson", "mc_logit", "variance"):
+        if part in ("mc_poisson", "mc_logit", "mc_effects"):
             globals()[part](out, args.quick, args.processes)
         else:
             globals()[part](out, args.quick)

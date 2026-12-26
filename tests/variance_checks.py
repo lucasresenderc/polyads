@@ -1,6 +1,6 @@
 """
 Exact variance: the package (sums over groups of polyads) against the original
-implementation (loop over all pairs of polyads sharing a link), kept here verbatim.
+implementation (loop over all pairs of polyads sharing a link), kept here.
 
     python tests/variance_checks.py            # correctness, all settings
     python tests/variance_checks.py --timing   # speed on simulated polyads
@@ -33,7 +33,6 @@ def pairwise_reference(
     permutation_group_ends: np.ndarray,
     expectations: np.ndarray,
     X_xis: np.ndarray,
-    variance_threshold: float,
 ) -> np.ndarray:
     """
     Compute covariance matrix for polyad parameter estimates.
@@ -52,8 +51,6 @@ def pairwise_reference(
         Expected values for each polyad.
     X_xis : np.ndarray
         Feature matrix for all polyads (shape: [n_polyads, p]).
-    variance_threshold : float
-        Threshold for variance approximation.
 
     Returns
     -------
@@ -63,45 +60,16 @@ def pairwise_reference(
     covariance_matrix = np.zeros((p, p))
     start = 0
     for i, end in enumerate(permutation_group_ends):
-        sum_probs = 0
-        approximate = True
-        if variance_threshold == 0:
-            approximate = False
-        if variance_threshold > 0 and variance_threshold < 1:
-            for d in range(D):
-                probs = np.sort(polyad_permutations[start:end, D+d])
-                # get the sum of squared counts of each unique value without numpy functions
-                sum_probs = 0
-                current_val = probs[0]
-                count = 1
-                for val in probs[1:]:
-                    if val == current_val:
-                        count += 1
-                    else:
-                        sum_probs += count**2
-                        current_val = val
-                        count = 1
-                sum_probs += count**2
-                if sum_probs / (end - start)**2 > variance_threshold * D:
-                    approximate = False
-                    break
-        
-        if approximate:
-            grad_term = np.zeros(p)
-            for i_p in range(start, end):
-                grad_term += X_xis[polyad_permutations[i_p, 2*D]] * expectations[polyad_permutations[i_p, 2*D]]
-            covariance_matrix = i/(i+1) * covariance_matrix + 1/(i+1) * grad_term[None, :] * grad_term[:, None]
-        else:
-            cov_term = np.zeros((p,p))
-            for i_p in range(start, end):
-                # add it with itself
-                cov_term += (X_xis[polyad_permutations[i_p, 2*D]][None, :] * X_xis[polyad_permutations[i_p, 2*D]][:, None]) * (expectations[polyad_permutations[i_p, 2*D]] * expectations[polyad_permutations[i_p, 2*D]]) / 2**D
-                for i_pp in range(i_p + 1, end):
-                    # count twice the distance because we are only looping over half the matrix
-                    w = expectations[polyad_permutations[i_p, 2*D]] * expectations[polyad_permutations[i_pp, 2*D]] / 2 ** np.sum(polyad_permutations[i_p, D:2*D] == polyad_permutations[i_pp, D:2*D])
-                    cov_term += w * (X_xis[polyad_permutations[i_p, 2*D]][None, :] * X_xis[polyad_permutations[i_pp, 2*D]][:, None])
-                    cov_term += w * (X_xis[polyad_permutations[i_pp, 2*D]][None, :] * X_xis[polyad_permutations[i_p, 2*D]][:, None])
-            covariance_matrix = i/(i+1) * covariance_matrix + 1/(i+1) * cov_term
+        cov_term = np.zeros((p,p))
+        for i_p in range(start, end):
+            # add it with itself
+            cov_term += (X_xis[polyad_permutations[i_p, 2*D]][None, :] * X_xis[polyad_permutations[i_p, 2*D]][:, None]) * (expectations[polyad_permutations[i_p, 2*D]] * expectations[polyad_permutations[i_p, 2*D]]) / 2**D
+            for i_pp in range(i_p + 1, end):
+                # count twice the distance because we are only looping over half the matrix
+                w = expectations[polyad_permutations[i_p, 2*D]] * expectations[polyad_permutations[i_pp, 2*D]] / 2 ** np.sum(polyad_permutations[i_p, D:2*D] == polyad_permutations[i_pp, D:2*D])
+                cov_term += w * (X_xis[polyad_permutations[i_p, 2*D]][None, :] * X_xis[polyad_permutations[i_pp, 2*D]][:, None])
+                cov_term += w * (X_xis[polyad_permutations[i_pp, 2*D]][None, :] * X_xis[polyad_permutations[i_p, 2*D]][:, None])
+        covariance_matrix = i/(i+1) * covariance_matrix + 1/(i+1) * cov_term
 
         start = end
     
@@ -122,27 +90,27 @@ def relative_gap(a, b):
     return 0.0 if scale == 0 and np.abs(a).max() == 0 else np.abs(a - b).max() / scale
 
 
-def compare(xis, u, X, threshold):
+def compare(xis, u, X):
     D, p, n = xis.shape[1], X.shape[1], len(xis)
     perms, ends, _ = _compute_polyad_permutation_groups(D, xis)
     # The package stores X in single precision, and the reference also multiplies it in single
     # precision, which limits it to about 7 digits. In double precision both must agree fully.
     args = (D, p, n, perms, ends, u)
-    exact = pairwise_reference(*args, X.astype(np.float64), float(threshold))
+    exact = pairwise_reference(*args, X.astype(np.float64))
     for name, kernel in (("reference", pairwise_reference), ("package", package_version)):
-        gap = relative_gap(kernel(*args, X, float(threshold)), exact)
+        gap = relative_gap(kernel(*args, X), exact)
         SINGLE[name] = max(SINGLE.get(name, 0), gap)
-    return relative_gap(package_version(*args, X.astype(np.float64), float(threshold)), exact)
+    return relative_gap(package_version(*args, X.astype(np.float64)), exact)
 
 
 def check_kernel():
-    """Random polyads: dimensions, covariates, sizes, overlap and thresholds."""
+    """Random polyads: dimensions, covariates, sizes and overlap, six draws of each."""
     rng, worst, count = np.random.default_rng(0), {}, 0
     for D, p, side, n in itertools.product((2, 3, 4, 5), (1, 2, 5), (2, 3, 6, 40), (1, 2, 30, 400)):
         xis = random_polyads(rng, D, [side] * D, n)
-        for threshold in (0, 0.02, 0.1, 0.2, 0.4, 1):
+        for _ in range(6):
             u, X = rng.normal(size=len(xis)), rng.normal(size=(len(xis), p)).astype(np.float32)
-            worst[D] = max(worst.get(D, 0), compare(xis, u, X, threshold))
+            worst[D] = max(worst.get(D, 0), compare(xis, u, X))
             count += 1
     for D, gap in worst.items():
         print(f"random polyads, D={D}: largest relative gap {gap:.1e}")
@@ -170,20 +138,20 @@ def check_hard_cases():
     }
     gaps = []
     for name, (xis, u, x) in cases.items():
-        gaps.append(max(compare(xis, u, x, t) for t in (0, 0.1, 0.25)))
+        gaps.append(compare(xis, u, x))
         print(f"{name}: largest relative gap {gaps[-1]:.1e}")
-    return 3 * len(cases), max(gaps)
+    return len(cases), max(gaps)
 
 
-def reference_in_double(D, p, n, perms, ends, u, X, variance_threshold):
-    return pairwise_reference(D, p, n, perms, ends, u, X.astype(np.float64), variance_threshold)
+def reference_in_double(D, p, n, perms, ends, u, X):
+    return pairwise_reference(D, p, n, perms, ends, u, X.astype(np.float64))
 
 
-def fit_both(df, X, loss, trials, threshold):
+def fit_both(df, X, loss, trials):
     D, results = df.shape[1] - 1, []
     for kernel in (package_version, reference_in_double):
         fitter._compute_polyad_pairwise_covariance = kernel
-        est = PolyadEstimator(loss=loss, variance_threshold=threshold)
+        est = PolyadEstimator(loss=loss)
         columns = df.columns.tolist()
         est.fit(df, columns[:-1], columns[-1], np.zeros(X.shape[-1]), X=X, trials=trials)
         results.append(est)
@@ -204,20 +172,18 @@ def check_fits():
             n_ds = (10, 10, 10, 10)
         trials = np.random.default_rng(2).integers(0, 6, size=n_ds) if mode == "binomial" else None
         df, X = generate_data(3, n_ds, c, np.inf, beta, y_mode=mode, trials=trials)
-        gaps = []
-        for threshold in (0.0, 0.1, 1.0):
-            new, old = fit_both(df, X, loss, trials, threshold)
-            assert np.array_equal(new.beta_, old.beta_) and new.n_pairs_ == old.n_pairs_
-            assert np.isfinite(old.var_).all(), (D, loss)
-            gaps.append(relative_gap(new.var_, old.var_))
-            count += 1
-        worst = max(worst, max(gaps))
-        print(f"fit, D={D}, {loss}: {new.n_polyads_} polyads, largest relative gap {max(gaps):.1e}")
+        new, old = fit_both(df, X, loss, trials)
+        assert np.array_equal(new.beta_, old.beta_) and new.n_pairs_ == old.n_pairs_
+        assert np.isfinite(old.var_).all(), (D, loss)
+        gap = relative_gap(new.var_, old.var_)
+        count += 1
+        worst = max(worst, gap)
+        print(f"fit, D={D}, {loss}: {new.n_polyads_} polyads, relative gap {gap:.1e}")
     return count, worst
 
 
 def timing():
-    """Exact variance only: same polyads, both implementations, best of three runs."""
+    """Same polyads, both implementations, best of three runs."""
     rng = np.random.default_rng(4)
     print("D   polyads         pairs   per link   pairwise (s)   groups (s)   ratio   relative gap")
     for D, sides in ((2, (300, 40, 12)), (3, (60, 14, 8)), (4, (14, 7, 5))):
@@ -225,7 +191,7 @@ def timing():
             xis = random_polyads(rng, D, [side] * D, n)
             u, X = rng.normal(size=len(xis)), rng.normal(size=(len(xis), 2)).astype(np.float32)
             perms, ends, n_pairs = _compute_polyad_permutation_groups(D, xis)
-            args = (D, 2, len(xis), perms, ends, u, X, 0.0)
+            args = (D, 2, len(xis), perms, ends, u, X)
             seconds, values = [], []
             for kernel in (pairwise_reference, package_version):
                 runs = []
@@ -259,15 +225,15 @@ def bikes():
             Y, trials = short[:S, :S, 4:], Y
         calls = []
         fitter._compute_polyad_pairwise_covariance = (
-            lambda *args, variance_threshold: calls.append(args) or np.eye(2))
+            lambda *args: calls.append(args) or np.eye(2))
         est = paper.fit(paper.long_format(Y), X, loss, trials=trials)
         fitter._compute_polyad_pairwise_covariance = package_version
         seconds, values = [], []
         for kernel in (reference_in_double, package_version):
             if S == 8:
-                kernel(*calls[0], 0.0)  # compile first
+                kernel(*calls[0])  # compile first
             start = time.perf_counter()
-            values.append(kernel(*calls[0], 0.0))
+            values.append(kernel(*calls[0]))
             seconds.append(time.perf_counter() - start)
         print(f"{S} stations, {loss}: {est.n_polyads_:,} polyads, {est.n_pairs_:,} pairs, "
               f"pairwise {seconds[0]:.2f} s, package {seconds[1]:.2f} s, "
@@ -281,7 +247,7 @@ if __name__ == "__main__":
     if parser.parse_args().bikes:
         bikes()
     elif parser.parse_args().timing:
-        compare(random_polyads(np.random.default_rng(0), 3, [5] * 3, 20), np.ones(20), np.ones((20, 2), np.float32), 0)
+        compare(random_polyads(np.random.default_rng(0), 3, [5] * 3, 20), np.ones(20), np.ones((20, 2), np.float32))
         timing()
     else:
         results = [check_kernel(), check_hard_cases(), check_fits()]
