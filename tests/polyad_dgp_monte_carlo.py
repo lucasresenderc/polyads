@@ -3,8 +3,8 @@ Monte Carlo comparison of PPML (binary / multiclass) and GMM (unleveled / levele
 on the three-way Poisson DGP from tests/basic_usage.py.
 """
 import numpy as np
-from src.polyads.data import generate_data
-from src.polyads.model import PolyadEstimator
+from polyads.data import generate_data
+from polyads.model import PolyadEstimator
 
 BETA_TRUE = np.array([1.0, -0.5], dtype=np.float32)
 GROUPS = [[0, 1], [0, 2], [1, 2]]

@@ -4,7 +4,7 @@ at beta_init in {0, true beta}.
 """
 import numpy as np
 import pandas as pd
-from src.polyads.model import PolyadEstimator
+from polyads.model import PolyadEstimator
 
 N_CITIES = 300
 N_SECTORS = 3

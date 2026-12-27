@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
-from src.polyads.data import generate_data
-from src.polyads.model import PolyadEstimator
+from polyads.data import generate_data
+from polyads.model import PolyadEstimator
 
 
 # Generate synthetic data with p-dimensional features

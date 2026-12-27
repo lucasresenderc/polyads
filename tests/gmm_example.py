@@ -1,6 +1,6 @@
 import numpy as np
-from src.polyads.data import generate_jochmans_panel
-from src.polyads.model import PolyadEstimator
+from polyads.data import generate_jochmans_panel
+from polyads.model import PolyadEstimator
 
 # Jochmans (2015) Table 1 DGP: two-way exponential model, Design 1, n = m = 50
 df, X = generate_jochmans_panel(seed=1, design=1, n=50, m=50, prob_non_zero=0.05)

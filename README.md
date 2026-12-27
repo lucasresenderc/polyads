@@ -15,6 +15,14 @@ Traditional PPML estimators may suffer from the incidental parameter problem whe
 - Computationally efficient for sparse network data
 - Asymptotically valid inference via sandwich variances that account for overlapping polyads
 
+## Installation
+
+```bash
+pip install polyads
+```
+
+The first fit after the installation takes a few seconds longer, because the code is then compiled.
+
 ## Estimator families
 
 All estimators share polyad enumeration, Newton optimization, and variance computation. The `loss` argument selects the objective and the data rules:
@@ -49,7 +57,7 @@ df, X = generate_data(
 
 columns = df.columns.tolist()
 estimator = PolyadEstimator(use_tqdm=True)  # loss="poisson_multiclass" by default
-estimator.fit(df, columns[:-1], columns[-1], np.zeros(2), X=X)
+estimator.fit(df, columns[:-1], columns[-1], X=X, names=["x1", "x2"])  # names are optional
 estimator.summary()
 ```
 
@@ -69,7 +77,7 @@ df, X = generate_data(
 )
 
 estimator = PolyadEstimator(loss="bernoulli", use_tqdm=True)
-estimator.fit(df, columns[:-1], columns[-1], np.zeros(2), X=X)
+estimator.fit(df, columns[:-1], columns[-1], X=X)
 estimator.summary()
 ```
 
@@ -85,7 +93,7 @@ df, X = generate_data(
 )
 
 estimator = PolyadEstimator(loss="binomial")
-estimator.fit(df, columns[:-1], columns[-1], np.zeros(2), X=X, trials=trials)
+estimator.fit(df, columns[:-1], columns[-1], X=X, trials=trials)
 estimator.summary()
 ```
 
@@ -103,11 +111,8 @@ df, X = generate_jochmans_panel(
 )
 columns = df.columns.tolist()
 
-estimator = PolyadEstimator(loss="gmm_leveled", use_tqdm=True)
-estimator.fit(
-    df, columns[:-1], columns[-1],
-    np.array([0.0], dtype=np.float32), X=X,
-)
+estimator = PolyadEstimator(loss="gmm_unleveled", use_tqdm=True)
+estimator.fit(df, columns[:-1], columns[-1], X=X)
 estimator.summary()
 ```
 
@@ -155,6 +160,8 @@ estimator = PolyadEstimator(
 
 You can override `loss` per fit: `estimator.fit(..., loss="gmm_leveled")`.
 
+The search starts from a vector of zeros, one per covariate. Use the argument `beta_init` of `fit` to start elsewhere. With `eval_X`, the number of covariates is found by calling it once with every index equal to zero.
+
 ### Two-way example (trade)
 
 ```python
@@ -162,9 +169,8 @@ You can override `loss` per fit: `estimator.fit(..., loss="gmm_leveled")`.
 estimator = PolyadEstimator(loss="poisson_multiclass")
 estimator.fit(
     df=df,
-    indices=["exporter", "importer"],
+    indices=["exporter", "importer"],    # columns with the codes 0, 1, 2, ...
     values="flow",
-    beta_init=np.zeros(p),
     X=features,
 )
 ```
@@ -177,7 +183,6 @@ estimator.fit(
     df=df,
     indices=["exporter", "importer", "year"],
     values="flow",
-    beta_init=np.zeros(p),
     X=features,
 )
 ```
@@ -189,7 +194,7 @@ By default the estimator removes the largest set of fixed effects, one for every
 ```python
 # log λ_ijt = β′X_ij + a_it + b_j, where X does not vary with t
 estimator.fit(
-    df=df, indices=["i", "j", "t"], values="y", beta_init=np.zeros(p),
+    df=df, indices=["i", "j", "t"], values="y",
     X=X,                              # shape (n_i, n_j, n_t, p), or (n_i, n_j, 1, p)
     fixed_effects=[("i", "t"), "j"],
 )
@@ -205,11 +210,11 @@ comparisons=[("i", "t"), "j"]                         # one
 comparisons=[[("i", "t"), "j"], ["i", ("j", "t")]]    # several
 ```
 
-**`X_indices`** says with which indices each covariate varies, so that useless comparisons are skipped. With an array `X` it is not needed. With `eval_X` it saves time:
+**`X_indices`** says with which indices each covariate varies, so that useless comparisons are skipped. With an array `X` it is not needed. With `eval_X` it must be declared:
 
 ```python
 estimator.fit(
-    df=df, indices=["i", "j", "t"], values="y", beta_init=np.zeros(2),
+    df=df, indices=["i", "j", "t"], values="y",
     eval_X=compute_features,                      # still receives the full key (i, j, t)
     fixed_effects=["i", "j", "t"],
     X_indices=[("i", "j"), ("i", "j", "t")],      # one entry per covariate
@@ -237,10 +242,31 @@ estimator.fit(
     df=df,
     indices=["i", "j", "t"],
     values="y",
-    beta_init=np.zeros(3),
     eval_X=compute_features,
 )
 ```
+
+The function is called once for each distinct cell of the active polyads. To make it faster, let it receive many cells at a time with `eval_X_batched=True`. It then gets an integer array with one cell per row, and returns an array with one row of covariates per cell:
+
+```python
+def compute_features(cells):
+    i, j, t = cells.T
+    return np.column_stack([
+        np.log(distance[i, j]),
+        fta_indicator[i, j, t],
+        border[i, j],
+    ])
+
+estimator.fit(
+    df=df,
+    indices=["i", "j", "t"],
+    values="y",
+    eval_X=compute_features,
+    eval_X_batched=True,
+)
+```
+
+In both cases the function must always return the same values for the same cell. With `eval_X_batched=True` it may be called more than once.
 
 ### Results and inference
 
@@ -252,11 +278,22 @@ estimator.summary(alpha=0.05)
 print(f"Converged: {estimator.converged_}")
 print(f"Iterations: {estimator.iterations_}")
 print(f"Active polyads: {estimator.n_polyads_}")
+print(f"Fixed effects: {estimator.fixed_effects_}")
+print(f"Comparisons: {estimator.comparisons_}")
 ```
+
+The summary also reports the loss, the fixed effects, and the comparisons used.
 
 ## Data format
 
-Supply a long-format `pandas.DataFrame` with index columns and one value column. Rows with zero outcomes may be omitted (they are dropped internally).
+Supply a long-format `pandas.DataFrame` with index columns and one value column. Rows with zero outcomes may be omitted (they are dropped internally), and a cell may not have two rows.
+
+The index columns must contain the codes 0, 1, 2, …, which are positions in `X`. To create them from names or years, and to add up repeated cells:
+
+```python
+df["i"], exporters = pd.factorize(df["exporter"])   # drop rows with missing names first: they get the code -1
+df = df.groupby(["i", "j"], as_index=False)["flow"].sum()
+```
 
 Validation depends on `loss`:
 
@@ -267,17 +304,15 @@ Validation depends on `loss`:
 | `binomial` | integers no larger than `trials` |
 | `gmm_*` | finite non-negative values (float allowed) |
 
-Feature array shape: `(n₁, …, nD, p)`, where an axis may have length 1 if no covariate varies with that index, or pass a callable `eval_X(key)` instead of materializing the full tensor.
+Feature array shape: `(n₁, …, nD, p)`, where an axis may have length 1 if no covariate varies with that index, or pass a function `eval_X` instead of materializing the full tensor.
 
 ## Diagnostics
 
+`fit` gives a Python warning if the search did not converge, if the coefficients cannot be told apart (singular Hessian), if there are no active polyads, if `max_n_polyads` was reached, or if an estimated variance is negative. The first three mean that the estimates should not be used.
+
 ```python
 if not estimator.converged_:
-    print("Warning: did not converge")
-
-if estimator.det_ < 1e-8:
-    print("Singular Hessian — possible collinearity")
-    estimator.summary()  # shows eigenstructure
+    estimator.summary()  # for a singular Hessian, shows its eigenvalues and eigenvectors
 
 print(f"Positive edges: {estimator.n_edges_}")
 print(f"Active polyads: {estimator.n_polyads_}")
@@ -285,15 +320,16 @@ print(f"Active polyads: {estimator.n_polyads_}")
 
 **No polyads found:** data too sparse or no variation within polyads.
 
+**Negative variance:** the standard error is then `NaN`. It is rare, and can happen with the moment estimators when few links form most polyads.
+
 **Singular Hessian:** collinear features. A covariate that is absorbed by the fixed effects because it does not vary with enough indices gives an error instead.
 
 ## Best practices
 
 1. **Pick the right `loss`** for your outcome type (counts, binary, or general non-negative).
 2. **Check sparsity:** this package is useful when \|E\| ≪ n.
-3. **Scale features** for numerical stability, especially with GMM.
-4. **Warm up:** run a small fit first (`max_n_polyads=10`) to compile Numba kernels.
-5. **Validate:** check convergence, Hessian determinant, and `n_polyads_`.
+3. **Use `eval_X_batched=True`** if `X` does not fit in memory and `eval_X` can use array operations.
+4. **Read the warnings,** and check `converged_` and `n_polyads_`.
 
 ## Examples
 
@@ -303,6 +339,7 @@ print(f"Active polyads: {estimator.n_polyads_}")
 | `tests/extensive_margin_example.py` | Bernoulli network |
 | `tests/binomial_checks.py` | Binomial loss against brute force, Bernoulli and Poisson |
 | `tests/fixed_effects_checks.py` | Choice of fixed effects and comparisons against direct computation |
+| `tests/input_checks.py` | Unsuitable data, units of the data, forms of input |
 | `tests/gmm_example.py` | Jochmans panel, GMM unleveled and leveled |
 | `tests/polyad_dgp_monte_carlo.py` | Monte Carlo comparison of all loss families |
 | `tests/jochmans_table1_replication.py` | GMM replication over Jochmans designs |

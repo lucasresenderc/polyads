@@ -6,8 +6,8 @@ Panel size n = m = 50, psi0 = 1, Monte Carlo replications over Designs 1--5
 and sparse edge probabilities prob_non_zero in {0.01, ..., 0.05}.
 """
 import numpy as np
-from src.polyads.data import generate_jochmans_panel
-from src.polyads.model import PolyadEstimator
+from polyads.data import generate_jochmans_panel
+from polyads.model import PolyadEstimator
 
 PSI0 = 1.0
 N_REP = 1000

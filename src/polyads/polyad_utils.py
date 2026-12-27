@@ -1,7 +1,7 @@
 import numpy as np
-from numba import jit
+from ._compile import jit
 
-@jit(nopython=True)
+@jit
 def _generate_polyad_sign_patterns(D: int) -> tuple:
     """
     Generate grid and sign patterns for polyads of dimension D.

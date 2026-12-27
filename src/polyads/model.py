@@ -1,11 +1,13 @@
+import warnings
 import numpy as np
 from scipy.stats import norm
 import pandas as pd
-from .validations import _validate_fit_inputs
+from .validations import _check_array_covers, _validate_fit_inputs
 from .fitter import _fit_polyad_estimator
+from .utils import _eval_cells
 from .comparisons import (
     array_X_indices, check_absorbed, check_eval_X, choose_comparisons, comparison_label,
-    parse_comparisons, parse_fixed_effects, parse_X_indices,
+    effect_labels, parse_comparisons, parse_fixed_effects, parse_X_indices,
 )
 
 class PolyadEstimator:
@@ -29,9 +31,11 @@ class PolyadEstimator:
         max_iter : int, optional
             Maximum number of optimization iterations (default: 100).
         tol : float, optional
-            Convergence tolerance for the optimization (default: 1e-4).
+            The search stops when the length of a step falls below tol (default: 1e-4).
         max_step : float, optional
-            Maximum step size for parameter updates (default: 1.0).
+            Largest length of a step (default: 1.0). For tol and max_step, steps are measured after
+            dividing each covariate by a power of 8 that makes its size about one, so that the units
+            of the covariates do not matter.
         loss : str, optional
             Loss function name. Supported: 'poisson_binary', 'poisson_multiclass',
             'poisson_binary_balanced', 'bernoulli', 'binomial', 'gmm_unleveled', 'gmm_leveled'.
@@ -55,7 +59,6 @@ class PolyadEstimator:
         self.beta_ = None
         self.n_edges_ = None
         self.n_polyads_ = None
-        self.n_pairs_ = None
         self.loss_ = None
         self.score_ = None
         self.hessian_ = None
@@ -63,8 +66,12 @@ class PolyadEstimator:
         self.var_ = None
         self.converged_ = None
         self.iterations_ = None
+        self.names_ = None
+        self.fixed_effects_ = None
         self.comparisons_ = None
-        self._show_comparisons = False
+        self._loss_name = None
+        self._singular = False
+        self._limit_reached = False
         self.time_ = None
 
     def _validate_input(self, df, beta_init, eval_X, X, loss, indices, values, trials):
@@ -91,9 +98,9 @@ class PolyadEstimator:
     def fit(
         self,
         df: pd.DataFrame,
-        indices: list,
+        indices: 'list | tuple',
         values: str,
-        beta_init: np.ndarray,
+        beta_init: 'np.ndarray | list | float | None' = None,
         eval_X: 'callable | None' = None,
         eval_kwargs: 'dict | None' = None,
         X: 'np.ndarray | None' = None,
@@ -102,6 +109,8 @@ class PolyadEstimator:
         fixed_effects: 'list | None' = None,
         X_indices: 'list | None' = None,
         comparisons: 'list | None' = None,
+        names: 'list | None' = None,
+        eval_X_batched: bool = False,
     ) -> 'PolyadEstimator':
         """
         Fit the polyad model to data.
@@ -109,13 +118,20 @@ class PolyadEstimator:
         Parameters
         ----------
         df : pandas.DataFrame
-            DataFrame with columns representing the observed data (typically columns: t, i, j, v).
-        beta_init : np.ndarray or list or float
-            Initial guess for the parameter vector (shape: (n_features,) or scalar).
+            One row per cell. Rows with a zero outcome may be omitted, and no cell may have two rows.
+        indices : list or tuple
+            Names of the index columns, which must contain the integer codes 0, 1, 2, ...
+        values : str
+            Name of the column with the outcome.
+        beta_init : np.ndarray, list, float or None, optional
+            Initial guess for the parameter vector (shape: (n_features,) or scalar). By default, a
+            vector of zeros. The number of covariates is then the length of the last axis of X, or
+            of the vector that eval_X returns when every index is zero.
         eval_X : callable or None, optional
-            Feature extraction function. If None and X is provided, uses default_eval_X(X).
-            Always receives the full key, with one value per index, whatever X_indices says, and
-            returns a feature vector.
+            Function that returns the vector of covariates of a cell. It receives the full key, an
+            array with one value per index, whatever X_indices says. It is called once for each
+            distinct cell of the active polyads, so it must always return the same values for the
+            same cell. See eval_X_batched to receive many cells at a time.
         eval_kwargs : dict or None, optional
             Additional keyword arguments to pass to eval_X.
         X : np.ndarray or None, optional
@@ -144,31 +160,64 @@ class PolyadEstimator:
             (i', j, t') and (i, j', t). By default, all the comparisons that remove the fixed
             effects and are not contained in a better one are pooled, and a message says so if
             there are several. The ones used are in `comparisons_`.
+        names : list, optional
+            Names of the covariates, shown by `summary`. By default, their positions 0, 1, 2, ...
+        eval_X_batched : bool, optional
+            If True, eval_X receives many cells at a time, as an integer array of shape (n, D) with one
+            cell per row, and returns an array of shape (n, p). This is much faster if eval_X uses
+            array operations. It may be called more than once. Default: False, one cell at a time.
 
         Returns
         -------
         self : PolyadEstimator
             The fitted estimator instance (self).
+
+        Warns
+        -----
+        UserWarning
+            If the estimates should not be used or need care: the search did not converge, the
+            coefficients cannot be told apart, there are no polyads, max_n_polyads was reached, or a
+            variance is negative.
         """
 
+        if isinstance(indices, tuple):
+            indices = list(indices)
         from_array = eval_X is None
         if from_array:
             if X is None:
                 raise ValueError("You must provide either eval_X or X (matrix)!")
             if isinstance(X, np.ndarray) and isinstance(indices, list) and X.ndim == len(indices):
                 X = X[..., None]  # a single covariate
-            eval_X = self.default_eval_X(X) if isinstance(X, np.ndarray) else (lambda key: None)
+        if eval_X_batched and from_array:
+            raise ValueError("eval_X_batched=True needs a function eval_X.")
         if eval_kwargs is None or from_array:
             eval_kwargs = {}
+
+        def evaluate(cells, p=None, finite=True):
+            return _eval_cells(eval_X, eval_kwargs, eval_X_batched, cells, p, finite)
 
         loss_name = loss if loss is not None else self.loss
 
         df, beta_init = self._validate_input(df, beta_init, eval_X, X, loss_name, indices, values, trials)
 
+        if beta_init is None:
+            if from_array:
+                p = X.shape[-1]
+            else:
+                p = evaluate(np.zeros((1, len(indices)), dtype=np.int64), finite=False).shape[1]
+            if p == 0:
+                raise ValueError("There are no covariates.")
+            beta_init = np.zeros(p)
         p = beta_init.size
         if from_array and (X.ndim != len(indices) + 1 or X.shape[-1] != p):
             raise ValueError(f"X has shape {X.shape}, but must have one axis for each of the {len(indices)} "
-                             f"indices and a last axis of length {p}, the size of beta_init.")
+                             f"indices and a last axis of length {p}, one position per coefficient.")
+        if from_array:
+            _check_array_covers(X, "X", df, indices, allow_length_one=True)
+        if names is None:
+            names = list(range(p))
+        elif isinstance(names, str) or len(names) != p:
+            raise ValueError(f"names must be a list with one name for each of the {p} covariates.")
         effects = parse_fixed_effects(fixed_effects, indices)
         X_positions = None if X_indices is None else parse_X_indices(X_indices, indices, p)
         if from_array:
@@ -176,7 +225,7 @@ class PolyadEstimator:
         elif X_positions is None:
             X_positions = [frozenset(range(len(indices)))] * p
         else:
-            check_eval_X(eval_X, eval_kwargs, X_positions, indices, df[indices].values)
+            check_eval_X(lambda cells: evaluate(cells, p, finite=False), X_positions, indices, df[indices].values)
         check_absorbed(effects, X_positions, indices)
         chosen_by_user = comparisons is not None
         if chosen_by_user:
@@ -192,8 +241,7 @@ class PolyadEstimator:
         result = _fit_polyad_estimator(
             beta_init,
             df,
-            eval_X,
-            eval_kwargs=eval_kwargs,
+            X if from_array else evaluate,
             max_iter=self.max_iter,
             tol=self.tol,
             max_step=self.max_step,
@@ -205,11 +253,14 @@ class PolyadEstimator:
             X_positions=X_positions,
         )
         self.comparisons_ = labels
-        self._show_comparisons = fixed_effects is not None or chosen_by_user
+        self.fixed_effects_ = effect_labels(effects, indices)
+        self.names_ = list(names)
+        self._loss_name = loss_name
+        self._singular = result['singular']
+        self._limit_reached = result['limit_reached']
         self.beta_ = result['beta']
         self.n_edges_ = result['n_edges']
         self.n_polyads_ = result['n_polyads']
-        self.n_pairs_ = result['n_pairs']
         self.loss_ = result['loss']
         self.score_ = result['score']
         self.hessian_ = result['hessian']
@@ -218,7 +269,28 @@ class PolyadEstimator:
         self.converged_ = result['converged']
         self.iterations_ = result['iterations']
         self.time_ = result['time']
+        for problem in self._problems():
+            warnings.warn(problem, stacklevel=2)
         return self
+
+    def _problems(self) -> list:
+        """Reasons not to trust the last fit."""
+        problems = []
+        if self.n_polyads_ == 0:
+            return ["No active polyads were found, so the data say nothing about the coefficients."]
+        if self._singular:
+            problems.append("The coefficients cannot be told apart (singular Hessian), so the estimates "
+                            "should not be used. See summary().")
+        elif not self.converged_:
+            problems.append(f"The search did not converge in {self.iterations_} iterations, so the estimates "
+                            f"should not be used. Increase max_iter or change beta_init.")
+        if self._limit_reached:
+            problems.append(f"The search for polyads stopped at max_n_polyads = {self.max_n_polyads}. The "
+                            f"polyads used are not a random sample, so the estimates may be biased.")
+        if (np.diag(self.var_) < 0).any():
+            problems.append("The estimated variance of a coefficient is negative, so its standard error is "
+                            "not available (NaN). This can happen when few links form most polyads.")
+        return problems
 
     def summary(self, alpha: float = 0.05) -> None:
         """
@@ -230,7 +302,8 @@ class PolyadEstimator:
             return
         beta = np.asarray(self.beta_)
         var = np.asarray(self.var_)
-        se = np.sqrt(np.diag(var))
+        with np.errstate(invalid="ignore"):
+            se = np.sqrt(np.diag(var))  # NaN if the estimated variance is negative
         z = beta / se
         p = 2 * (1 - norm.cdf(np.abs(z)))
         ci_low = beta + norm.ppf(alpha/2) * se
@@ -242,10 +315,13 @@ class PolyadEstimator:
             'P>|z|': p,
             f'[{100*alpha/2:.1f}%': ci_low,
             f'{100*(1-alpha/2):.1f}%]': ci_upp
-        })
+        }, index=self.names_)
         print("="*65)
         print("\t"*3 + "Polyad Fit Results")
         print("="*65)
+        print(f"Loss: {self._loss_name}")
+        print(f"Fixed Effects: {', '.join(self.fixed_effects_)}")
+        print(f"Comparisons: {'; '.join(self.comparisons_)}")
 
         if self.n_polyads_ == 0:
             print(f"No polyads found. No optimization step was taken.")
@@ -255,19 +331,17 @@ class PolyadEstimator:
             print(f"Time: {self.time_:.2f} seconds")
             print(f"Number of Positive Edges: {self.n_edges_}")
             print(f"Number of Active Polyads: {self.n_polyads_}")
-            if self._show_comparisons:
-                print(f"Comparisons: {'; '.join(self.comparisons_)}")
-            if self.n_polyads_ == self.max_n_polyads:
+            if self._limit_reached:
                 print("(Maximum number of polyads reached. Results may be unreliable.)")
 
-            if self.det_ <= 1e-8 and self.n_polyads_ > 0:
+            if self._singular:
                 print("="*65)
                 print(df)
                 print("="*65)
                 print("The optimization procedure encountered a singular Hessian,")
                 print("its eigenvalues and eigenvectors are:")
                 eigvals, eigvecs = np.linalg.eigh(self.hessian_)
-                eigvals *= (np.abs(eigvals) > 1e-8)
+                eigvals *= (np.abs(eigvals) > 1e-10 * np.abs(eigvals).max())
                 eigvecs *= (np.abs(eigvecs) > 1e-8)
                 df = pd.DataFrame({
                     "eigenvalue": eigvals,
@@ -277,9 +351,12 @@ class PolyadEstimator:
                 print(df)
                 print("A singular Hessian may be associated with collinear variables.")
                 print("It can also be associated with ill-defined models, e.g.,")
-                print("one feature do not vary and is absorbed by the fixed effects.")
+                print("one covariate does not vary or is absorbed by the fixed effects.")
                 print("The eigenvectors of zero may explain both cases.")
             else:
-                print(f"Number of Pairs of Active Polyads Sharing Edges: {self.n_pairs_}")
                 print("="*65)
                 print(df)
+                if (np.diag(var) < 0).any():
+                    print("="*65)
+                    print("A standard error is NaN because the estimated variance is negative.")
+                    print("This can happen when few links form most polyads.")

@@ -1,7 +1,7 @@
 import numpy as np
-from numba import jit
+from ._compile import jit
 
-@jit(nopython=True)
+@jit
 def _binary_search_edge_value(keys, values, query):
     """
     Generalized binary search for edge value in a sorted list of edge keys.

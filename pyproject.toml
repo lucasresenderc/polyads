@@ -1,14 +1,14 @@
 [build-system]
-requires = ["hatchling >= 1.26"]
+requires = ["hatchling >= 1.27"]
 build-backend = "hatchling.build"
 
 [project]
 name = "polyads"
-version = "0.0.2"
+dynamic = ["version"]
 authors = [
   { name="Lucas Resende", email="lucasresenderc@gmail.com" },
 ]
-description = "A Python package for estimating multi-way gravity models with high-dimensional fixed effects. Supports conditional likelihood (Poisson), extensive-margin Bernoulli, and GMM estimators."
+description = "Estimation and inference in sparse multi-way networks with high-dimensional fixed effects, for counts, binary, binomial, and other non-negative outcomes. The fixed effects are removed, not estimated."
 readme = "README.md"
 requires-python = ">=3.8"
 dependencies = [
@@ -21,14 +21,27 @@ dependencies = [
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering",
 ]
-license = { file = "LICENSE" }
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
+keywords = ["networks", "fixed effects", "gravity models", "conditional likelihood", "generalized method of moments", "incidental parameter problem"]
 
 [project.urls]
-Homepage = "https://lucasresenderc.github.io/"
+Homepage = "https://github.com/lucasresenderc/polyads"
+Issues = "https://github.com/lucasresenderc/polyads/issues"
+Changelog = "https://github.com/lucasresenderc/polyads/blob/main/CHANGELOG.md"
+Paper = "https://arxiv.org/abs/2512.02203"
+Author = "https://lucasresenderc.github.io/"
+
+[tool.hatch.version]
+path = "src/polyads/__init__.py"
 
 [tool.hatch.build.targets.sdist]
-only-include = ["src/polyads"]
+only-include = ["src/polyads", "CHANGELOG.md"]
+core-metadata-version = "2.4"  # accepted by twine and the Python Package Index
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/polyads"]
+core-metadata-version = "2.4"

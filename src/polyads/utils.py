@@ -33,3 +33,54 @@ def _eval_trials(trials, keys):
     if trials.ndim == 0:
         return np.full(len(keys), trials)
     return trials[tuple(np.asarray(keys, dtype=np.int64).T)]
+
+
+def _eval_cells(eval_X, kwargs, batched, cells, p=None, finite=True):
+    """
+    Covariates of some cells, from the function given by the user.
+
+    Parameters
+    ----------
+    batched : bool
+        Whether eval_X receives an array of cells, one per row, instead of a single cell.
+    cells : np.ndarray
+        Indices of the cells (shape: [n, D]).
+    p : int, optional
+        Number of covariates. By default, as many as eval_X returns.
+    finite : bool, optional
+        Whether NaN and infinite values give an error.
+
+    Returns
+    -------
+    np.ndarray
+        Covariates in double precision (shape: [n, p]).
+    """
+    n = len(cells)
+    if batched:
+        parts = []
+        for start in range(0, n, 1000000):  # in parts, to limit what eval_X keeps in memory
+            part = cells[start:start + 1000000]
+            x = np.asarray(eval_X(part.copy(), **kwargs), dtype=np.float64)
+            if x.shape == (len(part),) and p in (None, 1):  # a single covariate
+                x = x[:, None]
+            if x.ndim != 2 or len(x) != len(part) or x.shape[1] != (x.shape[1] if p is None else p):
+                raise ValueError(f"With eval_X_batched=True, eval_X receives an array with one cell per row and "
+                                 f"must return one row of covariates per cell. For {len(part)} cells it returned "
+                                 f"an array of shape {x.shape}" + ("." if p is None else
+                                 f" instead of {(len(part), p)}."))
+            parts.append(x)
+        values = np.concatenate(parts)
+    else:
+        rows = []
+        for cell in cells:
+            x = np.asarray(eval_X(cell.copy(), **kwargs), dtype=np.float64).ravel()
+            if p is not None and x.size != p:
+                raise ValueError(f"eval_X returned {x.size} values for the cell {tuple(cell.tolist())}, "
+                                 f"but there are {p} coefficients.")
+            rows.append(x)
+        values = np.array(rows)
+    if finite and not np.isfinite(values).all():
+        k = np.flatnonzero(~np.isfinite(values).all(axis=1))[0]
+        raise ValueError(f"eval_X returned a value that is NaN or infinite for the cell "
+                         f"{tuple(cells[k].tolist())}: {values[k].tolist()}.")
+    return values

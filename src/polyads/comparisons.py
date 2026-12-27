@@ -33,6 +33,12 @@ def comparison_label(groups, indices):
     return text + (", same " + ", ".join(fixed) if fixed else "")
 
 
+def effect_labels(effects, indices):
+    """Text of each fixed effect, such as '(i,t)', without those contained in another one."""
+    effects = list(dict.fromkeys(effects))
+    return [_label(effect, indices) for effect in effects if not any(effect < other for other in effects)]
+
+
 def parse_fixed_effects(fixed_effects, indices):
     """
     Index positions of each fixed effect; None gives every set of D - 1 indices.
@@ -87,21 +93,25 @@ def array_X_indices(X, declared, indices):
     return declared
 
 
-def check_eval_X(eval_X, kwargs, declared, indices, keys, n_checks=20):
-    """Change the indices that a covariate should not depend on, in a few cells, and compare."""
+def check_eval_X(evaluate, declared, indices, keys, n_checks=20):
+    """
+    Change the indices that a covariate should not depend on, in a few cells, and compare.
+
+    evaluate receives the cells (shape: [n, D]) and returns their covariates (shape: [n, p]).
+    """
     rng = np.random.default_rng(0)
-    levels = [np.unique(keys[:, d]) for d in range(len(indices))]
-    for _ in range(n_checks if len(keys) else 0):
-        key = np.array([rng.choice(level) for level in levels], dtype=np.int32)
-        x = np.atleast_1d(np.asarray(eval_X(key.copy(), **kwargs)))
-        for d in range(len(indices)):
-            other = key.copy()
-            other[d] = rng.choice(levels[d])
-            changed = np.broadcast_to(x != np.atleast_1d(np.asarray(eval_X(other, **kwargs))), len(declared))
-            for k, positions in enumerate(declared):
-                if d not in positions and changed[k]:
-                    raise ValueError(f"X_indices says that covariate {k} does not vary with {indices[d]!r}, "
-                                     f"but eval_X gives different values when that index changes.")
+    D = len(indices)
+    levels = [np.unique(keys[:, d]) for d in range(D)]
+    # In each block of D + 1 cells, the cell d + 1 differs from the first only in the index d
+    cells = np.repeat(np.stack([rng.choice(level, n_checks) for level in levels], axis=1), D + 1, axis=0)
+    for d in range(D):
+        cells[d + 1::D + 1, d] = rng.choice(levels[d], n_checks)
+    x = evaluate(cells.astype(np.int64)).reshape(n_checks, D + 1, len(declared))
+    for k, positions in enumerate(declared):
+        for d in range(D):
+            if d not in positions and not np.array_equal(x[:, 0, k], x[:, d + 1, k], equal_nan=True):
+                raise ValueError(f"X_indices says that covariate {k} does not vary with {indices[d]!r}, "
+                                 f"but eval_X gives different values when that index changes.")
 
 
 def _partial_partitions(D):

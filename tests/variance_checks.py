@@ -19,7 +19,8 @@ from numba import jit
 import polyads.fitter as fitter
 from polyads import PolyadEstimator, generate_data
 from polyads.polyad_eval import _compute_polyad_pairwise_covariance as package_version
-from polyads.polyad_generation import _compute_polyad_permutation_groups
+from polyads.polyad_utils import _generate_polyad_sign_patterns
+from polyads.pooling import PolyadSet, _number_cells
 
 warnings.filterwarnings("ignore")
 
@@ -76,6 +77,55 @@ def pairwise_reference(
     return (len(permutation_group_ends)/num_polyads**2) * covariance_matrix
 
 
+@jit(nopython=True)
+def permutations(
+    D: int,
+    xis: np.ndarray
+) -> np.ndarray:
+    """
+    Obtain all permutations (links) for polyads of dimension D.
+    """
+    grid, _ = _generate_polyad_sign_patterns(D)
+    num_polyads = xis.shape[0]
+    polyad_permutations = np.empty( (2**D*num_polyads, 2*D + 1), dtype=np.int32 )
+    i_perm = 0
+    for i, polyad_index in enumerate(xis):
+        for j in range(2**D):
+            polyad_permutations[i_perm, 2*D] = i
+            for d in range(D):
+                polyad_permutations[i_perm, d] = polyad_index[d][1] + grid[j][d] * (polyad_index[d][0] - polyad_index[d][1])
+                polyad_permutations[i_perm, D+d] = polyad_index[d][0] + grid[j][d] * (polyad_index[d][1] - polyad_index[d][0])
+            i_perm += 1
+    return polyad_permutations
+
+
+def permutation_groups(D: int, xis: np.ndarray) -> tuple:
+    """
+    Sort polyad permutations into link groups.
+    """
+    xi_permutations = permutations(D, xis)
+    xi_permutations = xi_permutations[np.lexsort([xi_permutations[:, i] for i in range(D)])]
+    permutation_group_ends = np.append(
+        1 + np.where(
+            np.sum(np.abs(xi_permutations[1:, :D] - xi_permutations[:-1, :D]), axis=1) > 0
+        )[0],
+        xi_permutations.shape[0],
+    )
+    return xi_permutations, permutation_group_ends
+
+
+def shared_cells(D, xis):
+    """The cells of the polyads, numbered by the package."""
+    polyads = PolyadSet(D, xis, xis, np.arange(D), None, np.empty(len(xis)), None)
+    _number_cells([polyads])
+    return polyads.cells, polyads.n_cells
+
+
+def reference(D, p, n, codes, cells, n_cells, u, X):
+    """The original implementation, which finds the shared cells by itself, called as the package's."""
+    return pairwise_reference(D, p, n, *permutation_groups(D, codes), u, X)
+
+
 def random_polyads(rng, D, n_values, n):
     """Distinct polyads in the package's format: xis[k, d] = (index, alternate)."""
     xis = np.sort(np.array([[rng.choice(v, 2, replace=False) for v in n_values] for _ in range(n)]), axis=2)
@@ -92,12 +142,11 @@ def relative_gap(a, b):
 
 def compare(xis, u, X):
     D, p, n = xis.shape[1], X.shape[1], len(xis)
-    perms, ends, _ = _compute_polyad_permutation_groups(D, xis)
     # The package stores X in single precision, and the reference also multiplies it in single
     # precision, which limits it to about 7 digits. In double precision both must agree fully.
-    args = (D, p, n, perms, ends, u)
-    exact = pairwise_reference(*args, X.astype(np.float64))
-    for name, kernel in (("reference", pairwise_reference), ("package", package_version)):
+    args = (D, p, n, xis, *shared_cells(D, xis), u)
+    exact = reference(*args, X.astype(np.float64))
+    for name, kernel in (("reference", reference), ("package", package_version)):
         gap = relative_gap(kernel(*args, X), exact)
         SINGLE[name] = max(SINGLE.get(name, 0), gap)
     return relative_gap(package_version(*args, X.astype(np.float64)), exact)
@@ -133,6 +182,7 @@ def check_hard_cases():
         "contributions from 1e-8 to 1e8": (base, 10.0 ** rng.uniform(-8, 8, len(base)), X),
         "alternating signs": (base, (-1.0) ** np.arange(len(base)), ones),
         "indices up to 2^31 - 1": (wide_index, rng.normal(size=len(wide)), X[:len(wide)]),
+        "indices up to 2^19": (wide_index // 2**12 + wide, rng.normal(size=len(wide)), X[:len(wide)]),
         "maximal overlap": (nested, rng.normal(size=len(nested)), rng.normal(size=(len(nested), 3)).astype(np.float32)),
         "very uneven dimensions, D=4": (uneven, rng.normal(size=len(uneven)), rng.normal(size=(len(uneven), 2)).astype(np.float32)),
     }
@@ -143,8 +193,8 @@ def check_hard_cases():
     return len(cases), max(gaps)
 
 
-def reference_in_double(D, p, n, perms, ends, u, X):
-    return pairwise_reference(D, p, n, perms, ends, u, X.astype(np.float64))
+def reference_in_double(*args):
+    return reference(*args[:-1], args[-1].astype(np.float64))
 
 
 def fit_both(df, X, loss, trials):
@@ -173,7 +223,7 @@ def check_fits():
         trials = np.random.default_rng(2).integers(0, 6, size=n_ds) if mode == "binomial" else None
         df, X = generate_data(3, n_ds, c, np.inf, beta, y_mode=mode, trials=trials)
         new, old = fit_both(df, X, loss, trials)
-        assert np.array_equal(new.beta_, old.beta_) and new.n_pairs_ == old.n_pairs_
+        assert np.array_equal(new.beta_, old.beta_)
         assert np.isfinite(old.var_).all(), (D, loss)
         gap = relative_gap(new.var_, old.var_)
         count += 1
@@ -190,10 +240,12 @@ def timing():
         for side, n in itertools.product(sides, (1000, 10000)):
             xis = random_polyads(rng, D, [side] * D, n)
             u, X = rng.normal(size=len(xis)), rng.normal(size=(len(xis), 2)).astype(np.float32)
-            perms, ends, n_pairs = _compute_polyad_permutation_groups(D, xis)
-            args = (D, 2, len(xis), perms, ends, u, X)
+            perms, ends = permutation_groups(D, xis)
+            sizes = np.diff(ends, prepend=0)
+            n_pairs = (sizes * (sizes + 1) // 2).sum()
+            args = (D, 2, len(xis), xis, *shared_cells(D, xis), u, X)
             seconds, values = [], []
-            for kernel in (pairwise_reference, package_version):
+            for kernel in (reference, package_version):
                 runs = []
                 for _ in range(3):
                     start = time.perf_counter()
@@ -235,7 +287,7 @@ def bikes():
             start = time.perf_counter()
             values.append(kernel(*calls[0]))
             seconds.append(time.perf_counter() - start)
-        print(f"{S} stations, {loss}: {est.n_polyads_:,} polyads, {est.n_pairs_:,} pairs, "
+        print(f"{S} stations, {loss}: {est.n_polyads_:,} polyads, "
               f"pairwise {seconds[0]:.2f} s, package {seconds[1]:.2f} s, "
               f"relative gap {relative_gap(values[1], values[0]):.1e}", flush=True)
 

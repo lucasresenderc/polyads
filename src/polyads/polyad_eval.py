@@ -1,74 +1,38 @@
 import numpy as np
-from numba import jit
+from ._compile import jit
 from .losses import _compute_polyad_loss, _compute_polyad_gmm_moment
 from .polyad_utils import _generate_polyad_sign_patterns
 
 
-def _compute_polyad_features(
-    D: int,
-    p: int,
-    xis: np.ndarray,
-    X,
-    args: tuple = None,
-    kwargs: dict = None
-) -> np.ndarray:
+@jit
+def _sum_over_cells(cells: np.ndarray, values: np.ndarray, signs: np.ndarray) -> tuple:
     """
-    Build the antisymmetric feature matrix X_xis = S_plus - S_minus.
-    """
-    S_plus, S_minus = _compute_polyad_features_gmm(D, p, xis, X, args=args, kwargs=kwargs)
-    return S_plus - S_minus
+    Sums of the covariates over the cells of each polyad with positive and with negative sign.
 
-
-def _compute_polyad_features_gmm(
-    D: int,
-    p: int,
-    xis: np.ndarray,
-    X,
-    args: tuple = None,
-    kwargs: dict = None,
-    group_of: np.ndarray = None
-) -> tuple:
-    """
-    Build the sign-summed feature matrices for the GMM moment.
-
-    S_plus collects the features of the positive-sign configurations and
-    S_minus those of the negative-sign configurations. The antisymmetric
-    instrument is X_xis = S_plus - S_minus.
-
-    group_of gives the group with which each index moves, when polyads are formed by D groups of
-    indices; by default each index is its own group.
+    Parameters
+    ----------
+    cells : np.ndarray
+        Numbers of the cells of each polyad (shape: [n_polyads, 2**D]).
+    values : np.ndarray
+        Covariates of each cell (shape: [n_cells, p]).
 
     Returns
     -------
     tuple
-        (S_plus, S_minus), each of shape [n_polyads, p].
+        (S_plus, S_minus), of shape [n_polyads, p]. The contrast of a polyad is S_plus - S_minus.
     """
-    if args is None:
-        args = ()
-    if kwargs is None:
-        kwargs = {}
-    num_polyads = xis.shape[0]
-    S_plus = np.zeros((num_polyads, p), dtype=np.float32)
-    S_minus = np.zeros((num_polyads, p), dtype=np.float32)
-    grid, signs = _generate_polyad_sign_patterns(D)
-    if group_of is None:
-        group_of = range(D)
-    group_of = [int(g) for g in group_of]
-    key = np.empty(len(group_of), dtype=np.int32)
-    power_D = 2 ** D
-    for i_polyad, polyad_index in enumerate(xis):
-        for i in range(power_D):
-            for d, g in enumerate(group_of):
-                key[d] = polyad_index[d][grid[i][g]]
-            X_config = np.asarray(X(key, *args, **kwargs), dtype=np.float32)
-            if signs[i] > 0:
-                S_plus[i_polyad] += X_config
-            else:
-                S_minus[i_polyad] += X_config
+    p = values.shape[1]
+    S_plus = np.zeros((cells.shape[0], p))
+    S_minus = np.zeros((cells.shape[0], p))
+    for i in range(cells.shape[0]):
+        for c in range(cells.shape[1]):
+            S = S_plus if signs[c] > 0 else S_minus
+            for q in range(p):
+                S[i, q] += values[cells[i, c], q]
     return S_plus, S_minus
 
 
-@jit(nopython=True)
+@jit
 def _evaluate_polyad_losses(
     D: int,
     Y_xis: np.ndarray,
@@ -118,7 +82,7 @@ def _evaluate_polyad_losses(
     return log_likelihoods, expectations, variances
 
 
-@jit(nopython=True)
+@jit
 def _evaluate_polyad_gmm(
     D: int,
     Y_xis: np.ndarray,
@@ -173,7 +137,7 @@ def _evaluate_polyad_gmm(
     return s, G, g_is
 
 
-@jit(nopython=True)
+@jit
 def _exact_link_covariance(D: int, p: int, alternates: np.ndarray, scores: np.ndarray) -> np.ndarray:
     """
     Sum of w_ab * outer(scores[a], scores[b]) over all pairs (a, b) of polyads through one
@@ -242,18 +206,19 @@ def _exact_link_covariance(D: int, p: int, alternates: np.ndarray, scores: np.nd
     return cov_term
 
 
-@jit(nopython=True)
+@jit
 def _compute_polyad_pairwise_covariance(
     D: int,
     p: int,
     num_polyads: int,
-    polyad_permutations: np.ndarray,
-    permutation_group_ends: np.ndarray,
+    codes: np.ndarray,
+    cells: np.ndarray,
+    n_cells: int,
     expectations: np.ndarray,
     X_xis: np.ndarray,
 ) -> np.ndarray:
     """
-    Exact covariance of the score: each pair of polyads sharing a link counts once.
+    Exact covariance of the score: each pair of polyads sharing a cell counts once.
 
     Parameters
     ----------
@@ -261,10 +226,12 @@ def _compute_polyad_pairwise_covariance(
         Polyad dimension.
     p : int
         Features dimension.
-    polyad_permutations : np.ndarray
-        Array of all polyad permutations (shape: [n_permutations, 2*D + 1]).
-    permutation_group_ends : np.ndarray
-        Indices marking the end of each permutation group.
+    num_polyads : int
+        Number of polyads by which the score is divided.
+    codes : np.ndarray
+        The two values of each polyad in each dimension (shape: [n_polyads, D, 2]).
+    cells : np.ndarray
+        Numbers of the cells of each polyad, from 0 to n_cells - 1 (shape: [n_polyads, 2**D]).
     expectations : np.ndarray
         Expected values for each polyad.
     X_xis : np.ndarray
@@ -275,23 +242,40 @@ def _compute_polyad_pairwise_covariance(
     np.ndarray
         Covariance matrix (shape: [p, p]).
     """
+    grid, _ = _generate_polyad_sign_patterns(D)
+    n, n_corners = cells.shape
+
+    # Polyads of each cell: rows[starts[c]:starts[c + 1]] holds polyad * n_corners + corner
+    starts = np.zeros(n_cells + 1, dtype=np.int64)
+    for i in range(n):
+        for j in range(n_corners):
+            starts[cells[i, j] + 1] += 1
+    starts = np.cumsum(starts)
+    free = starts.copy()
+    rows = np.empty(n * n_corners, dtype=np.int64)
+    for i in range(n):
+        for j in range(n_corners):
+            rows[free[cells[i, j]]] = i * n_corners + j
+            free[cells[i, j]] += 1
+
     covariance_matrix = np.zeros((p, p))
-    start = 0
-    for i, end in enumerate(permutation_group_ends):
-        rows = polyad_permutations[start:end]
+    for cell in range(n_cells):
+        start, end = starts[cell], starts[cell + 1]
+        if start == end:
+            continue
         scores = np.empty((end - start, p))
+        alternates = np.empty((end - start, D), dtype=np.int64)
         for k in range(end - start):
+            i, j = rows[start + k] // n_corners, rows[start + k] % n_corners
             for q in range(p):
-                scores[k, q] = X_xis[rows[k, 2*D], q] * expectations[rows[k, 2*D]]
-        cov_term = _exact_link_covariance(D, p, rows[:, D:2*D], scores)
-        covariance_matrix = i/(i+1) * covariance_matrix + 1/(i+1) * cov_term
-
-        start = end
-    
-    return (len(permutation_group_ends)/num_polyads**2) * covariance_matrix
+                scores[k, q] = X_xis[i, q] * expectations[i]
+            for d in range(D):
+                alternates[k, d] = codes[i, d, 1 - grid[j, d]]
+        covariance_matrix += _exact_link_covariance(D, p, alternates, scores)
+    return covariance_matrix / num_polyads**2
 
 
-@jit(nopython=True)
+@jit
 def _evaluate_loss(
     p : int,
     X_xis: np.ndarray,

@@ -23,7 +23,6 @@ def to_frame(Y):
 
 def fit(Y, X, loss="poisson_multiclass", beta_init=None, max_iter=100, **kwargs):
     est = PolyadEstimator(loss=loss, max_iter=max_iter, tol=1e-6)
-    beta_init = np.zeros(X.shape[-1]) if beta_init is None else beta_init
     with contextlib.redirect_stdout(io.StringIO()):
         return est.fit(to_frame(Y), NAMES[:Y.ndim], "Y", beta_init, X=X, **kwargs)
 
@@ -151,13 +150,21 @@ def check_objective():
 
 def check_variance():
     """Sandwich with the middle matrix added up over all pairs of polyads that share a cell."""
-    for design in DESIGNS:
+    # Pooled comparisons with four groups, which are never chosen by default
+    a, b, c, d = NAMES
+    four = ((3, 3, 3, 3), -0.8, [a, b, c, d], ["abc", "abcd"])
+    given = [[[a, b, c, d], [(a, d), b, c], [a, (b, d), c]], [[a, b, c, d], [(a, d), (b, c)], [a, b, (c, d)]]]
+    for design, chosen in [(design, None) for design in DESIGNS] + [(four, chosen) for chosen in given]:
         for loss in ("poisson_multiclass", "gmm_unleveled"):
             Y, X, theta, beta, comparisons = setup(design, 2)
+            if chosen is not None:
+                comparisons = [[[NAMES.index(name) for name in group] for group in groups] for groups in chosen]
             polyads = brute_polyads(Y, comparisons, X)
-            est = fit(Y, X, loss, beta, max_iter=1, fixed_effects=design[2])
+            est = fit(Y, X, loss, beta, max_iter=1, fixed_effects=design[2], comparisons=chosen)
             if not np.isfinite(est.var_).all():
+                assert chosen is None
                 continue
+            assert est.n_polyads_ == len(polyads)
             scores, cells = [], []
             for (plus, minus), down, up in polyads:
                 plus_i, minus_i = tuple(np.array(plus).T), tuple(np.array(minus).T)
@@ -174,11 +181,13 @@ def check_variance():
                 cells.append(set(plus + minus))
             scores = np.array(scores)
             shared = np.array([[len(a & b) for b in cells] for a in cells])
+            assert set(np.unique(shared)) <= {0, 1, 2, 4, 8, 16}
             middle = scores.T @ (shared > 0) @ scores / len(polyads)**2
             inverse = np.linalg.inv(est.hessian_)
             np.testing.assert_allclose(est.var_, inverse @ middle @ inverse.T, rtol=1e-3,
                                        atol=1e-4 * np.abs(est.var_).max())
-            print(f"variance: {loss:19s} {'; '.join(est.comparisons_):40s} {len(polyads)} polyads, equal")
+            print(f"variance: {loss:19s} {'; '.join(est.comparisons_):40s} {len(polyads)} polyads, "
+                  f"sharing {np.unique(shared[~np.eye(len(cells), dtype=bool)])} cells, equal")
 
 
 # -------------------------------------------------------------- inputs
@@ -209,7 +218,7 @@ def check_inputs():
     seen = []
 
     def eval_X(key):
-        seen.append(len(key))
+        seen.append(tuple(key))
         return X[tuple(key)]
     by_function = lambda **kw: PolyadEstimator(tol=1e-6).fit(to_frame(Y), NAMES[:3], "Y", [0.0], eval_X=eval_X, **kw)
     out = io.StringIO()
@@ -217,10 +226,42 @@ def check_inputs():
         same(full, by_function(fixed_effects=fe, X_indices=[("a", "b")]))
         n_calls = len(seen)
         undeclared = by_function(fixed_effects=fe)
-    assert set(seen) == {3}  # eval_X always receives every index
+    assert {len(key) for key in seen} == {3}  # eval_X always receives every index
     assert "All of them are used" in out.getvalue() and "a | (b,c); (a,c) | b." in out.getvalue()
     np.testing.assert_allclose(undeclared.beta_, full.beta_, atol=1e-4)
-    assert len(seen) - n_calls > n_calls  # declaring X_indices saves evaluations
+    assert len(set(seen[n_calls:])) == len(seen) - n_calls  # each cell is read once, also with two comparisons
+
+    # Default starting values: zeros, one per covariate of X or of eval_X at the origin
+    two = np.concatenate([X, np.random.default_rng(5).normal(size=Y.shape + (1,))], axis=-1).astype(np.float32)
+    keys = []
+
+    def from_table(key, table):
+        keys.append(tuple(key))
+        return table[tuple(key)]
+    options = dict(fixed_effects=[("a", "c"), "b"])
+    given = fit(Y, two, beta_init=np.zeros(2), **options)
+    same(given, fit(Y, two, **options))
+    same(given, PolyadEstimator(tol=1e-6).fit(to_frame(Y), NAMES[:3], "Y", eval_X=from_table,
+                                              eval_kwargs={"table": two}, **options))
+    assert keys[0] == (0, 0, 0)
+    alone = PolyadEstimator(tol=1e-6).fit(to_frame(Y), NAMES[:3], "Y", X=X[..., 0], **options)
+    same(alone, fit(Y, X, beta_init=[0.0], **options))
+    same(alone, PolyadEstimator(tol=1e-6).fit(  # eval_X may return a number
+        to_frame(Y), NAMES[:3], "Y", eval_X=lambda key: X[tuple(key)][0], **options))
+
+    # What the summary says about the model
+    def summary(est):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            est.summary()
+        return out.getvalue()
+    text = summary(given)
+    assert "Loss: poisson_multiclass\nFixed Effects: (a,c), b\nComparisons: (a,c) | b\n" in text
+    assert "Pairs" not in text
+    default = PolyadEstimator().fit(to_frame(Y), NAMES[:3], "Y", X=two[..., 1:], loss="gmm_unleveled")
+    assert "Loss: gmm_unleveled\nFixed Effects: (a,b), (a,c), (b,c)\nComparisons: a | b | c\n" in summary(default)
+    assert fit(Y, X, fixed_effects=["b"]).fixed_effects_ == ["b", "a", "c"]  # always removed
+    assert fit(Y, X, fixed_effects=["a", ("a", "c")]).fixed_effects_ == ["(a,c)", "b"]
 
     # Choosing comparisons
     out = io.StringIO()
@@ -247,6 +288,7 @@ def check_inputs():
         error(lambda: fit(Y, X, fixed_effects=fe, comparisons=[("a", "b"), "c"])),
         error(lambda: fit(Y, X, fixed_effects=fe, comparisons=[("a", "b")])),
         error(lambda: fit(Y, X[:, :, :, 0:0], beta_init=[0.0], fixed_effects=fe)),
+        error(lambda: fit(Y, X[:, :, :, 0:0], fixed_effects=fe)),
     ]
     print("inputs: all forms agree; errors read:")
     for message in messages:
@@ -259,8 +301,9 @@ def check_coverage(replications=150):
     """Estimates and 95% intervals when the outcome is Poisson."""
     for n_ds, c, fe, x in [((25, 25, 4), -3.0, [("a", "c"), "b"], ["ab"]),
                            ((25, 25, 4), -3.0, [("a", "c"), ("b", "c")], ["ab", "abc"]),
-                           ((25, 25, 4), -3.3, ["a", "b", "c"], ["ab", "abc"])]:
-        effects = parse_fixed_effects(fe, NAMES[:3])
+                           ((25, 25, 4), -3.3, ["a", "b", "c"], ["ab", "abc"]),
+                           ((12, 12, 12, 4), -3.5, [("a", "b"), ("b", "c"), ("a", "c"), "d"], ["abc"])]:
+        effects = parse_fixed_effects(fe, NAMES[:len(n_ds)])
         X_positions = [frozenset(NAMES.index(z) for z in g) for g in x]
         beta = np.array([1.0, -0.5])[:len(x)]
         b, se = [], []

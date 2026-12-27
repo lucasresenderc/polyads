@@ -1,5 +1,5 @@
 import numpy as np
-from numba import jit
+from ._compile import jit
 
 LOSS_REGISTRY = {
     "poisson_multiclass": {
@@ -70,7 +70,7 @@ def value_dtype(loss: str):
     return resolve_loss(loss)["dtype"]
 
 
-@jit(nopython=True)
+@jit
 def _compute_polyad_gmm_moment(
     logA: float,
     logB: float,
@@ -122,7 +122,7 @@ def _compute_polyad_gmm_moment(
     return g, dg
 
 
-@jit(nopython=True)
+@jit
 def _compute_polyad_loss(
     Y_xis: np.ndarray,
     m_xis: float,

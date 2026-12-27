@@ -23,6 +23,8 @@ jobs:
       run: pip install . flake8
     - name: Look for syntax errors and undefined names
       run: flake8 src tests paper --select=E9,F63,F7,F82 --show-source
+    - name: Unsuitable data, units, and forms of input
+      run: python tests/input_checks.py
     - name: Estimators against brute force
       run: python tests/binomial_checks.py
     - name: Exact variance against the pairwise loop

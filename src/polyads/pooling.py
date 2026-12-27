@@ -2,11 +2,13 @@
 Polyads of one or several comparisons (see comparisons.py), and the variance when they are pooled.
 """
 import itertools
+import warnings
 import numpy as np
+from numba.core.errors import NumbaPendingDeprecationWarning
 from .polyad_generation import _find_active_polyads, _add_binomial_slack
-from .polyad_eval import _compute_polyad_features_gmm
+from .polyad_eval import _sum_over_cells
 from .polyad_utils import _generate_polyad_sign_patterns
-from .utils import _get_keys_values
+from .utils import _eval_trials, _get_keys_values
 
 
 class PolyadSet:
@@ -16,28 +18,31 @@ class PolyadSet:
     xis : the two values of each of the D original indices (shape: [n, D, 2]).
     codes : the two values of each group, coded as integers (shape: [n, K, 2]).
     group_of : the group with which each original index moves (shape: [D]).
+    cells : the numbers given by _number_cells to the 2**K cells of each polyad (shape: [n, 2**K]).
+    signs : the signs of these cells (shape: [2**K]).
     """
 
     def __init__(self, K, xis, codes, group_of, Y_xis, m_xis, M_xis):
         self.K, self.xis, self.codes, self.group_of = K, xis, codes, group_of
         self.Y_xis, self.m_xis, self.M_xis = Y_xis, m_xis, M_xis
+        self.cells, self.n_cells = None, None
+        self.grid, self.signs = _generate_polyad_sign_patterns(K)
 
     @property
     def size(self):
         return self.m_xis.size
 
     def keep(self, mask):
-        for name in ("xis", "codes", "Y_xis", "m_xis", "M_xis"):
-            setattr(self, name, getattr(self, name)[mask])
-
-    def corners(self):
-        """Indices of the 2**K cells of each polyad, and their signs (shape: [n, 2**K, D] and [2**K])."""
-        grid, signs = _generate_polyad_sign_patterns(self.K)
-        return np.stack([self.xis[:, d, grid[:, g]] for d, g in enumerate(self.group_of)], axis=-1), signs
+        for name in ("xis", "codes", "Y_xis", "m_xis", "M_xis", "cells"):
+            if getattr(self, name) is not None:
+                setattr(self, name, getattr(self, name)[mask])
 
 
 def _polyads_of_comparison(keys, values, groups, X_positions, max_n_polyads, extensive_margin):
-    """Active polyads of one comparison, without those in which every covariate cancels."""
+    """
+    Active polyads of one comparison, without those in which every covariate cancels, and whether the
+    search stopped at max_n_polyads.
+    """
     D, K = keys.shape[1], len(groups)
     fixed = [d for d in range(D) if not any(d in group for group in groups)]
     # Each group becomes one integer index. The fixed indices are coded with the first group.
@@ -60,9 +65,11 @@ def _polyads_of_comparison(keys, values, groups, X_positions, max_n_polyads, ext
         if len(part) < 2 and len(parts) > 1:
             continue
         primary, edge_indices, edge_values = _get_keys_values(part)
-        found.append(_find_active_polyads(
-            K, primary, edge_indices, [v.astype(np.float64) for v in edge_values], room,
-            extensive_margin=extensive_margin))
+        with warnings.catch_warnings():  # Numba plans to change how it receives lists
+            warnings.simplefilter("ignore", NumbaPendingDeprecationWarning)
+            found.append(_find_active_polyads(
+                K, primary, edge_indices, [v.astype(np.float64) for v in edge_values], room,
+                extensive_margin=extensive_margin))
         room -= found[-1][0].shape[0]
     if not found:
         found = [(np.empty((0, K, 2), np.int32), np.empty((0, 2**K)), np.empty(0), np.empty(0))]
@@ -85,33 +92,69 @@ def _polyads_of_comparison(keys, values, groups, X_positions, max_n_polyads, ext
         alive |= survives
     if not alive.all():
         polyads.keep(alive)
-    return polyads
+    return polyads, room == 0
+
+
+def _number_cells(sets):
+    """
+    Number the distinct cells of the polyads 0, 1, 2, ..., with the same numbers in all sets.
+
+    Each set receives the numbers of its cells. They are used to read the covariates and the trials of
+    each cell once, to find repeated polyads, and to find the polyads that share a cell.
+
+    Returns
+    -------
+    np.ndarray
+        The indices of the cells, sorted (shape: [n_cells, D]).
+    """
+    low = np.min([s.xis.min(axis=(0, 2)) for s in sets if s.size], axis=0).astype(np.int64)
+    high = np.max([s.xis.max(axis=(0, 2)) for s in sets if s.size], axis=0).astype(np.int64)
+    span = high - low + 1
+    n_rows = sum(s.size * 2**s.K for s in sets)
+    n_possible = np.prod(span.astype(np.float64))
+    small = np.int32 if n_rows < 2**31 else np.int64
+
+    if n_possible >= 2**62:  # a cell has no single 64-bit code: compare the indices
+        rows = np.concatenate([
+            np.stack([s.xis[:, d, s.grid[:, g]] for d, g in enumerate(s.group_of)], axis=-1).reshape(-1, len(span))
+            for s in sets]).astype(np.int64)
+        table, numbers = np.unique(rows, axis=0, return_inverse=True)
+    else:
+        strides = np.append(np.cumprod(span[:0:-1])[::-1], 1)
+        listed = n_possible <= max(2**24, 2 * n_rows)  # one position in memory for each possible cell
+        codes = [np.empty((s.size, 2**s.K), dtype=np.int32 if listed and n_possible < 2**31 else np.int64)
+                 for s in sets]
+        for s, code in zip(sets, codes):
+            for i in range(2**s.K):
+                code[:, i] = sum((s.xis[:, d, s.grid[i, g]] - low[d]) * strides[d] for d, g in enumerate(s.group_of))
+        if listed:
+            present = np.zeros(int(n_possible), dtype=bool)
+            for code in codes:
+                present[code] = True
+            found = np.flatnonzero(present)
+            position = np.empty(len(present), dtype=small)
+            position[found] = np.arange(len(found))
+            numbers = [position[code] for code in codes]
+        else:
+            found, numbers = np.unique(np.concatenate([code.ravel() for code in codes]), return_inverse=True)
+        table = found[:, None] // strides % span + low
+    if not isinstance(numbers, list):
+        numbers = np.split(numbers.ravel(), np.cumsum([s.size * 2**s.K for s in sets])[:-1])
+    for s, number in zip(sets, numbers):
+        s.cells, s.n_cells = number.reshape(-1, 2**s.K).astype(small, copy=False), len(table)
+    return table
 
 
 def _cell_hashes(sets):
-    """A random 64-bit number for each cell, the same in all sets (list of arrays [n, 2**K]), and the signs."""
-    corners, signs = zip(*(s.corners() for s in sets))
-    D = corners[0].shape[-1]
-    flat = np.concatenate([c.reshape(-1, D) for c in corners]).astype(np.int64)
-    low = flat.min(axis=0)
-    span = flat.max(axis=0) - low + 1
-    if np.prod(span.astype(np.float64)) < 2**62:
-        ids = np.zeros(len(flat), dtype=np.int64)
-        for d in range(D):
-            ids = ids * span[d] + flat[:, d] - low[d]
-        cells, cell = np.unique(ids, return_inverse=True)
-    else:
-        cells, cell = np.unique(flat, axis=0, return_inverse=True)
-    numbers = np.random.default_rng(0).integers(0, 2**63, size=len(cells), dtype=np.uint64)
-    ends = np.cumsum([c.shape[0] * c.shape[1] for c in corners])[:-1]
-    return [h.reshape(c.shape[:2]) for h, c in zip(np.split(numbers[cell.ravel()], ends), corners)], signs
+    """A random 64-bit number for each cell, the same in all sets (list of arrays [n, 2**K])."""
+    numbers = np.random.default_rng(0).integers(0, 2**63, size=sets[0].n_cells, dtype=np.uint64)
+    return [numbers[s.cells] for s in sets]
 
 
 def _drop_repeated(sets):
     """Keep the first copy of the polyads found by more than one comparison."""
-    hashes, signs = _cell_hashes(sets)
-    sides = [np.sort(np.stack([h[:, s == 1].sum(axis=1), h[:, s == -1].sum(axis=1)], axis=1), axis=1)
-             for h, s in zip(hashes, signs)]
+    sides = [np.sort(np.stack([h[:, s.signs == 1].sum(axis=1), h[:, s.signs == -1].sum(axis=1)], axis=1), axis=1)
+             for h, s in zip(_cell_hashes(sets), sets)]
     _, first = np.unique(np.concatenate(sides), axis=0, return_index=True)
     mask = np.zeros(sum(s.size for s in sets), dtype=bool)
     mask[first] = True
@@ -120,25 +163,63 @@ def _drop_repeated(sets):
             s.keep(keep)
 
 
-def find_polyads(keys, values, comparisons, X_positions, eval_X, eval_kwargs, p,
-                 max_n_polyads, extensive_margin, trials=None):
-    """Active polyads of all comparisons, with their features S_plus, S_minus and X_xis."""
-    sets, room = [], int(max_n_polyads)
+def _covariates_of(cells, X, p):
+    """Covariates of the cells, from an array or a function of the cells (shape: [n_cells, p])."""
+    if not isinstance(X, np.ndarray):
+        return X(cells, p)
+    return X[tuple(cells[:, d] if X.shape[d] > 1 else np.zeros(len(cells), dtype=np.int64)
+                   for d in range(cells.shape[1]))].astype(np.float64)
+
+
+def find_polyads(keys, values, comparisons, X_positions, X, p,
+                 max_n_polyads, extensive_margin, trials=None, keep_sums=True):
+    """
+    Active polyads of all comparisons, with their features.
+
+    X is an array or a function of the cells and p. It is read once for each distinct cell. Each set
+    receives the contrasts X_xis and, if keep_sums, the sums S_plus and S_minus over the cells of each
+    sign.
+
+    Returns
+    -------
+    tuple
+        (sets, levels, limit_reached): the polyads, the root mean square of each covariate over their
+        cells, and whether the search stopped at max_n_polyads.
+    """
+    sets, room, limit_reached = [], int(max_n_polyads), False
     for groups in comparisons:
         if room > 0:
-            sets.append(_polyads_of_comparison(keys, values, groups, X_positions, room, extensive_margin))
-            room -= sets[-1].size
-    if len(sets) > 1 and sum(s.size for s in sets) > 0:
+            polyads, stopped = _polyads_of_comparison(
+                keys, values, groups, X_positions, room, extensive_margin)
+            sets.append(polyads)
+            limit_reached |= stopped
+            room -= polyads.size
+        else:
+            limit_reached = True
+    if sum(s.size for s in sets) == 0:
+        return [], np.zeros(p), limit_reached
+    cells = _number_cells(sets)
+    if len(sets) > 1:
         _drop_repeated(sets)
-    for s in sets:
-        if trials is not None:
-            keep, Y_xis, m_xis, M_xis = _add_binomial_slack(s.K, s.xis, s.Y_xis, trials, s.group_of)
+    if trials is not None:
+        n_trials = _eval_trials(trials, cells)
+        for s in sets:
+            keep, Y_xis, m_xis, M_xis = _add_binomial_slack(s.K, s.Y_xis, n_trials[s.cells])
             s.keep(keep)
             s.Y_xis, s.m_xis, s.M_xis = Y_xis, m_xis, M_xis
-        s.S_plus, s.S_minus = _compute_polyad_features_gmm(
-            s.K, p, s.xis, eval_X, kwargs=eval_kwargs, group_of=s.group_of)
-        s.X_xis = s.S_plus - s.S_minus
-    return [s for s in sets if s.size > 0]
+    sets = [s for s in sets if s.size > 0]
+    if not sets:
+        return [], np.zeros(p), limit_reached
+
+    uses = sum(np.bincount(s.cells.ravel(), minlength=len(cells)) for s in sets)  # polyads of each cell
+    covariates = np.zeros((len(cells), p))
+    covariates[uses > 0] = _covariates_of(cells[uses > 0], X, p)
+    for s in sets:
+        S_plus, S_minus = _sum_over_cells(s.cells, covariates, s.signs)
+        s.X_xis = S_plus - S_minus
+        if keep_sums:
+            s.S_plus, s.S_minus = S_plus, S_minus
+    return sets, np.sqrt(uses @ covariates**2 / uses.sum()), limit_reached
 
 
 def _shared_cell_weights(largest):
@@ -162,18 +243,18 @@ def cross_covariance(sets, scores):
 
     Pairs are not listed. For each number m, the scores are added up over the polyads that contain the
     same m cells, and the squares of these totals are combined with the weights above.
-
-    Returns
-    -------
-    tuple
-        (covariance, n_pairs), where n_pairs counts pairs once per shared cell.
     """
     p = scores[0].shape[1]
-    hashes, _ = _cell_hashes(sets)
+    hashes = _cell_hashes(sets)
     second_largest = sorted(s.K for s in sets)[-2]
     weights = _shared_cell_weights(2**second_largest)
-    covariance, n_pairs = np.zeros((p, p)), 0
-    for m, weight in enumerate(weights, start=1):
+    # Single cells: they are already numbered
+    totals = [np.stack([sum(np.bincount(s.cells[:, i], weights=score[:, q], minlength=s.n_cells)
+                            for i in range(2**s.K)) for q in range(p)], axis=1)
+              for s, score in zip(sets, scores)]
+    total = sum(totals)
+    covariance = weights[0] * (total.T @ total - sum(part.T @ part for part in totals))
+    for m, weight in enumerate(weights[1:], start=2):
         subsets = [list(itertools.combinations(range(h.shape[1]), m)) for h in hashes]
         n_rows = sum(h.shape[0] * len(c) for h, c in zip(hashes, subsets))
         n_parts = 1 + n_rows // 20000000  # sets of cells are handled in parts, to save memory
@@ -200,7 +281,4 @@ def cross_covariance(sets, scores):
             groups = np.flatnonzero(new_key[starts])
             total = np.add.reduceat(by_origin, groups, axis=0)           # same cells
             covariance += weight * (total.T @ total - by_origin.T @ by_origin)
-            if m == 1:
-                counts = np.diff(np.append(starts, len(keys))).astype(np.int64)
-                n_pairs += int(((np.add.reduceat(counts, groups)**2).sum() - (counts**2).sum()) // 2)
-    return covariance, n_pairs
+    return covariance
