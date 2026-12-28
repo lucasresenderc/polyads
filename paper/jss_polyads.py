@@ -468,13 +468,18 @@ def ppml_data(df, n_ds, X):
 
 
 def ppml_fit(data):
-    """PPML with pyfixest, clustered by the first D - 1 dimensions, or None if not installed."""
+    """
+    PPML with pyfixest, or None if not installed.
+
+    Standard errors are robust to heteroskedasticity and not clustered, because polyads also takes the
+    outcomes of different cells as independent.
+    """
     try:
         import pyfixest
     except ImportError:
         return None
     x, f = ([c for c in data.columns if c.startswith(letter)] for letter in "xf")
-    return pyfixest.fepois(f"Y ~ {' + '.join(x)} | {' + '.join(f)}", data=data, vcov={"CRV1": f[-1]})
+    return pyfixest.fepois(f"Y ~ {' + '.join(x)} | {' + '.join(f)}", data=data, vcov="hetero")
 
 
 # Sparse networks as in Resende et al. (2025): |E| = C sqrt(n), with n growing.
@@ -484,6 +489,11 @@ SPARSE = {
     3: (1, (200, 400, 800), (1, 2, 4, 8, 16)),
     4: (20, (116, 232, 463), (1, 2, 4, 8, 16)),
 }
+# ppmlhdfe is run only where its median time was below 20 seconds in a trial with 10 networks. In the
+# other designs, (D, number of values of i_1, C), pyfixest was at least five times faster, although it
+# found no solution in those with D = 4, and most fits of ppmlhdfe there reached the time limit.
+PPMLHDFE_SKIPPED = {(2, 1800, 1), (3, 200, 16), (3, 400, 16), (3, 800, 4), (3, 800, 8), (3, 800, 16),
+                    *((4, side, C) for side in (116, 232, 463) for C in (4, 8, 16) if (side, C) != (116, 4))}
 SPARSE_QUICK = {2: (1, (60, 90), (0.5, 1)), 3: (1, (40, 60), (4, 8)), 4: (20, (30, 40), (4, 8))}
 
 
@@ -529,7 +539,6 @@ def sparse_network(D, side, C, seed):
 
 
 STATA_LIMIT = 120   # seconds allowed for one ppmlhdfe fit
-STATA_SCREEN = 160  # the same when three fits share the machine, which makes each up to 25% slower
 STATA_PROGRAM = """args D
 set processors 1
 local fe f0
@@ -537,11 +546,11 @@ forvalues d = 1/`=`D' - 1' {
     local fe `fe' f`d'
 }
 use "warm_up.dta", clear
-capture ppmlhdfe Y x0, absorb(`fe') vce(cluster f`=`D' - 1')
+capture ppmlhdfe Y x0, absorb(`fe') vce(robust)
 use "network.dta", clear
 timer clear
 timer on 1
-capture noisily ppmlhdfe Y x0, absorb(`fe') vce(cluster f`=`D' - 1')
+capture noisily ppmlhdfe Y x0, absorb(`fe') vce(robust)
 local rc = _rc
 timer off 1
 quietly timer list 1
@@ -565,8 +574,8 @@ def find_stata():
     return next((shutil.which(name) for name in names if name and shutil.which(name)), None)
 
 
-def stata_fit(stata, D, side, C, seed, limit=STATA_LIMIT):
-    """One ppmlhdfe fit in its own Stata process, stopped after `limit` seconds."""
+def stata_fit(stata, D, side, C, seed):
+    """One ppmlhdfe fit in its own Stata process, stopped after STATA_LIMIT seconds."""
     data = {}
     for name, design in (("warm_up", (D, 40, 4 if D > 2 else 1, 0)), ("network", (D, side, C, seed))):
         Y, X = sparse_network(*design)
@@ -581,7 +590,7 @@ def stata_fit(stata, D, side, C, seed, limit=STATA_LIMIT):
                                    stdout=subprocess.DEVNULL)
         # The limit is on the timed fit; the allowance covers starting Stata and the warm-up
         try:
-            process.wait(limit + 10)
+            process.wait(STATA_LIMIT + 10)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
@@ -596,7 +605,7 @@ def stata_fit(stata, D, side, C, seed, limit=STATA_LIMIT):
             status = "ok" if beta != "nan" else f"error {rc}"
             if status == "ok" and float(se) == 0:  # reported as converged, but not an estimate
                 status = "zero standard error"
-            if float(seconds) > limit:
+            if float(seconds) > STATA_LIMIT:
                 seconds, beta, se, status = STATA_LIMIT, "nan", "nan", "time limit"
     return [D, Y.size, C, seed, len(df), "ppmlhdfe", seconds, beta, se, "", status]
 
@@ -624,15 +633,13 @@ def scaling_worker(path, quick, seeds):
     """Time the three programs on every sparse network, and add one line per fit to a CSV file.
 
     Every recorded time is that of a fit that runs alone. The programs take turns on each network, and
-    each replication covers all networks, so that they meet the same conditions. Many four-way fits of
-    ppmlhdfe do not end within the limit. To save time, these designs are first tried three at a time
-    with a higher limit. Those that exceed it are recorded as "time limit"; the others are timed alone.
+    each replication covers all networks, so that they meet the same conditions. ppmlhdfe is not run in
+    the designs of PPMLHDFE_SKIPPED.
 
     Lines already in the file are kept, so an interrupted run continues where it stopped.
     """
     import csv
     import warnings
-    from concurrent.futures import ThreadPoolExecutor
     warnings.filterwarnings("ignore")
     header = "D n C seed links method seconds beta se polyads status".split()
     done = set()
@@ -664,14 +671,6 @@ def scaling_worker(path, quick, seeds):
         for seed in range(1, seeds + 1):
             missing = lambda design, method: (
                 design[0], int(design[1]**2 * {2: 1, 3: 5, 4: 15}[design[0]]), design[2], seed, method) not in done
-            slow = [design for design in sparse_designs(quick)
-                    if stata and design[0] == 4 and design[2] >= 4 and missing(design, "ppmlhdfe")]
-            with ThreadPoolExecutor(3) as pool:
-                for design, line in zip(slow, pool.map(lambda design: stata_fit(
-                        stata, *design, seed, limit=STATA_SCREEN), slow)):
-                    if line[-1] == "time limit":
-                        record(line)
-                        done.add((line[0], line[1], line[2], seed, "ppmlhdfe"))
             for design in sparse_designs(quick):
                 methods = [method for method in ("polyads", "pyfixest") if missing(design, method)]
                 if methods:
@@ -680,7 +679,7 @@ def scaling_worker(path, quick, seeds):
                         record([design[0], int(np.prod(n_ds)), design[2], seed, len(df), method,
                                 *timed_fit(method, df, n_ds, X)])
                     del df, X
-                if stata and missing(design, "ppmlhdfe"):
+                if stata and design not in PPMLHDFE_SKIPPED and missing(design, "ppmlhdfe"):
                     record(stata_fit(stata, *design, seed))
             print(f"replication {seed} of {seeds}: {time.strftime('%d %b %H:%M')}", flush=True)
 
@@ -714,6 +713,11 @@ def scaling_tables(out):
             key = (D, sizes[D][-1], C)
             texts, errors, counts = [], [], []
             for name in names:
+                if (*key, name) not in seconds.index:  # not run
+                    texts.append("--")
+                    errors.append(np.nan)
+                    counts.append("--")
+                    continue
                 data = cells.get_group((*key, name))
                 good = data[data.status == "ok"].beta
                 texts.append(f"{good.mean():.2f} ({good.std(ddof=1):.2f})" if len(good) > 1 else "--")
@@ -750,16 +754,16 @@ def scaling_figure(out, names, sizes, constants, seconds, solved):
             for ax, n in zip(column, sizes[D]):
                 for name in reversed(names):  # polyads on top
                     color, marker = styles[name]
-                    y = [seconds[D, n, C, name] for C in constants[D]]
-                    ax.plot(constants[D], y, color=color, linewidth=1.5, solid_capstyle="round", zorder=3)
-                    for C, value in zip(constants[D], y):
+                    x = [C for C in constants[D] if (D, n, C, name) in seconds.index]  # those that were run
+                    y = [seconds[D, n, C, name] for C in x]
+                    ax.plot(x, y, color=color, linewidth=1.5, solid_capstyle="round", zorder=3)
+                    for C, value in zip(x, y):
                         complete = solved[D, n, C, name] == 1
                         ax.plot(C, value, marker=marker, markersize=4.6, zorder=4, markeredgewidth=1.1,
                                 markeredgecolor=color, markerfacecolor=color if complete else "white")
-                ax.axhline(STATA_LIMIT, color="#9a9a9a", linewidth=0.8, dashes=(5, 3), zorder=1)
                 ax.set_xscale("log", base=2)
                 ax.set_yscale("log")
-                ax.set_ylim(0.006, 400)
+                ax.set_ylim(0.006, 120)
                 ax.margins(x=0.09)
                 ax.xaxis.set_major_locator(FixedLocator(constants[D]))
                 ax.set_xticks(constants[D], [f"{C:g}" for C in constants[D]])
@@ -776,8 +780,6 @@ def scaling_figure(out, names, sizes, constants, seconds, solved):
         for ax, n in zip(axes[:, -1], sizes[2]):
             ax.annotate(f"{n / 1e6:.1f} million cells", (1.03, 0.5), xycoords="axes fraction", rotation=270,
                         va="center", ha="left", fontsize=8.5, color=ink)
-        axes[0, 0].annotate("120-second limit", (0.02, STATA_LIMIT), xycoords=("axes fraction", "data"),
-                            xytext=(0, 2), textcoords="offset points", fontsize=6.5, color=muted)
         figure.subplots_adjust(left=0.085, right=0.955, bottom=0.1, top=0.862)
         figure.text(0.012, 0.49, "Median seconds per fit", rotation=90, va="center", fontsize=8.5)
         figure.text(0.52, 0.008, r"Density $C=|\mathcal{E}|/\sqrt{n}$", ha="center", fontsize=8.5)
