@@ -741,54 +741,50 @@ def scaling_figure(out, names, sizes, constants, seconds, solved):
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
     from matplotlib.ticker import FixedLocator, NullLocator
-    ink, muted, grid = "#191919", "#666666", "#e6e6e6"
-    styles = {"polyads": ("#257de0", "o"), "ppmlhdfe": ("#f47230", "s"), "pyfixest": ("#00b894", "^")}
+    styles = {"polyads": "-", "ppmlhdfe": (0, (5, 2.2)), "pyfixest": (0, (1, 1.6))}  # solid, dashed, dotted
+    line = dict(color="black", linewidth=1.1)
+    point = dict(color="black", marker="o", linestyle="", markersize=3.4, markeredgewidth=0.8)
     settings = {"font.family": "serif", "font.serif": ["CMU Serif", "Latin Modern Roman", "cmr10", "DejaVu Serif"],
                 "mathtext.fontset": "cm", "axes.formatter.use_mathtext": True, "font.size": 8.5,
-                "text.color": ink, "pdf.fonttype": 42}
+                "pdf.fonttype": 42}
     with plt.rc_context(settings):
         n_rows = max(map(len, sizes.values()))
         figure, axes = plt.subplots(n_rows, len(sizes), figsize=(6.3, 1.12 * n_rows + 0.65), sharey=True,
-                                    sharex="col", gridspec_kw=dict(hspace=0.14, wspace=0.07), squeeze=False)
+                                    sharex="col", gridspec_kw=dict(hspace=0.16, wspace=0.08), squeeze=False)
         for column, D in zip(axes.T, sizes):
             for ax, n in zip(column, sizes[D]):
                 for name in reversed(names):  # polyads on top
-                    color, marker = styles[name]
                     x = [C for C in constants[D] if (D, n, C, name) in seconds.index]  # those that were run
                     y = [seconds[D, n, C, name] for C in x]
-                    ax.plot(x, y, color=color, linewidth=1.5, solid_capstyle="round", zorder=3)
+                    ax.plot(x, y, linestyle=styles[name], **line)
                     for C, value in zip(x, y):
                         complete = solved[D, n, C, name] == 1
-                        ax.plot(C, value, marker=marker, markersize=4.6, zorder=4, markeredgewidth=1.1,
-                                markeredgecolor=color, markerfacecolor=color if complete else "white")
+                        ax.plot(C, value, markerfacecolor="black" if complete else "white", **point)
                 ax.set_xscale("log", base=2)
                 ax.set_yscale("log")
-                ax.set_ylim(0.006, 120)
-                ax.margins(x=0.09)
+                ax.set_ylim(0.004, 200)
+                ax.margins(x=0.08)
                 ax.xaxis.set_major_locator(FixedLocator(constants[D]))
                 ax.set_xticks(constants[D], [f"{C:g}" for C in constants[D]])
                 ax.set_yticks([0.01, 0.1, 1, 10, 100], ["0.01", "0.1", "1", "10", "100"])
                 ax.xaxis.set_minor_locator(NullLocator())
                 ax.yaxis.set_minor_locator(NullLocator())
-                for height in (0.01, 0.1, 1, 10):
-                    ax.axhline(height, color=grid, linewidth=0.6, zorder=0)
-                ax.tick_params(length=0, labelsize=7.5, labelcolor=muted, pad=3)
-                for side in ax.spines.values():
-                    side.set_visible(False)
-                ax.spines["bottom"].set(visible=True, color="#b0b0b0", linewidth=0.7)
-            column[0].set_title(["Two", "Three", "Four"][D - 2] + " dimensions", fontsize=9.5, color=ink, pad=6)
+                ax.tick_params(length=2.5, width=0.5, labelsize=7.5, direction="in", pad=3)
+                ax.grid(color="#dddddd", linewidth=0.5)
+                ax.set_axisbelow(True)
+                ax.spines[["top", "right"]].set_visible(False)
+                ax.spines[["left", "bottom"]].set_linewidth(0.5)
+            column[0].set_title(["Two", "Three", "Four"][D - 2] + " dimensions", fontsize=9, pad=5)
         for ax, n in zip(axes[:, -1], sizes[2]):
             ax.annotate(f"{n / 1e6:.1f} million cells", (1.03, 0.5), xycoords="axes fraction", rotation=270,
-                        va="center", ha="left", fontsize=8.5, color=ink)
+                        va="center", ha="left", fontsize=8.5)
         figure.subplots_adjust(left=0.085, right=0.955, bottom=0.1, top=0.862)
         figure.text(0.012, 0.49, "Median seconds per fit", rotation=90, va="center", fontsize=8.5)
         figure.text(0.52, 0.008, r"Density $C=|\mathcal{E}|/\sqrt{n}$", ha="center", fontsize=8.5)
-        handles = [Line2D([], [], color=color, marker=marker, markersize=4.6, linewidth=1.5, label=name)
-                   for name, (color, marker) in styles.items()]
-        handles.append(Line2D([], [], linestyle="", marker="o", markersize=4.6, markerfacecolor="white",
-                              markeredgewidth=1.1, markeredgecolor=muted, label="some fits gave no estimate"))
+        handles = [Line2D([], [], linestyle=styles[name], label=name, **line) for name in names]
+        handles.append(Line2D([], [], markerfacecolor="white", label="some fits gave no estimate", **point))
         figure.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.52, 1.0), ncol=4, fontsize=8.5,
-                      frameon=False, handlelength=1.8, columnspacing=2)
+                      frameon=False, handlelength=2.6, columnspacing=2)
         figure.savefig(out / "scaling.pdf")
         plt.close(figure)
 
